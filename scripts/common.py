@@ -6,6 +6,19 @@ from pathlib import Path
 WORK = Path(os.environ.get("AI_YEAR_REVIEW_HOME") or Path.home() / ".ai-year-review")
 
 _SECRET_NAME = r"(?:[\w-]*(?:api[_-]?key|apikey|secret|token|passwd|password|pwd|access[_-]?key|private[_-]?key)|密码|口令|密钥|令牌)"
+# 没写“密码”两个字的口令：靠前面的服务器地址、登录名或账号来认。只认 ASCII，遇到中文就停
+_LOGIN = r"(?i:root|ubuntu|admin|administrator|debian|centos|ec2-user|opc|deploy)(?![A-Za-z0-9_])"
+_NAME = r"[A-Za-z0-9_][A-Za-z0-9_.@-]{1,40}"
+_HOST = r"(?<![A-Za-z0-9_.@-])[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+(?::\d+)?(?:/[^\s`\"'|\u0080-\U0010ffff]*)?"
+_ADDR = r"(?:https?://[^\s`\"'|\u0080-\U0010ffff]+|(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?![\d.]))"
+_GAP = r"(?:[\s`\"'*|]+(?:/[\s`\"'*]+)?)"
+_CHAR = r"[^\s`\"'|\u0080-\U0010ffff]"
+_PASS = rf"(?![/~.\[-])(?={_CHAR}*[\d!@#$%^&*]){_CHAR}{{6,}}"          # 前文已经很明确，带数字或符号就算
+_MIXED = rf"(?![/~.\[-])(?!(?i:sha|md|base|aes|argon)-?\d)(?={_CHAR}*[A-Za-z])(?={_CHAR}*\d){_CHAR}{{6,}}"
+# 前文不够明确时要更像口令：大小写加四位连续数字，或字母、数字中间夹着符号
+_STRONG = (rf"(?![/~.\[-])(?:(?={_CHAR}*[a-z])(?={_CHAR}*[A-Z])(?={_CHAR}*\d{{4}})|(?={_CHAR}*[A-Za-z])(?={_CHAR}*\d)(?={_CHAR}*[!$^&*][A-Za-z0-9]))"
+           rf"(?!{_CHAR}*[/(=]){_CHAR}{{6,}}")
+_TOKEN = r"[A-Za-z0-9!@#$^&*_.~+-]"
 _RULES = [
     (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", "[私钥]"),
     (r"(\b[a-z][a-z0-9+.-]*://)[^\s/@:]*:[^\s/@]+@", r"\1[凭据]@"),
@@ -15,7 +28,17 @@ _RULES = [
     (r"\b(?:AKIA|ASIA|LTAI|AKID)[A-Za-z0-9]{12,}\b", "[密钥]"),
     (r"\bAIza[\w-]{30,}", "[密钥]"),
     (r"(?i)\b(bearer|basic)\s+[\w.~+/=-]{8,}", r"\1 [token]"),
-    (r"(?i)(" + _SECRET_NAME + r"[\"']?\s*(?:[:=：]|是|为)\s*[\"']?)(?!\[)[^\s\"',，。;；]{4,}", r"\1[密钥]"),
+    (r"(?i)(" + _SECRET_NAME + r"[\"'`*]*\s*(?:[:=：]|是|为)\s*[\"'`*]*)(?!\[)[^\s\"',，。;；]{4,}", r"\1[密钥]"),
+    (rf"((?:密码|口令|(?<![A-Za-z])(?i:passwd|password|pwd)){_GAP}){_MIXED}", r"\1[密钥]"),
+    (rf"({_HOST}{_GAP}{_LOGIN}(?:{_GAP}|\s*[/:：,，]\s*)){_PASS}", r"\1[密钥]"),
+    (rf"({_ADDR}{_GAP}{_NAME}{_GAP}){_STRONG}", r"\1[密钥]"),
+    (rf"((?<![A-Za-z0-9_]){_LOGIN}@[A-Za-z0-9_.-]+(?:\s+-p\s*\d+)?{_GAP}(?:{_LOGIN}{_GAP})?){_STRONG}", r"\1[密钥]"),
+    (rf"((?<![A-Za-z0-9_/.-]){_LOGIN}[`\"']?(?:\s+/\s+|\s*\|\s*)[`\"']?){_PASS}", r"\1[密钥]"),
+    (rf"((?:用户名?|账号|账户|登录|(?<![A-Za-z])(?i:user(?:name)?|login|creds))[\s:：=(`\"'*]*{_NAME}[`\"']?\s+/\s+[`\"']?){_MIXED}", r"\1[密钥]"),
+    (rf"((?:用户名?|账号|账户|登录|(?<![A-Za-z])(?i:user(?:name)?|login|creds))[\s:：=(`\"'*]*{_NAME}{_GAP}){_STRONG}", r"\1[密钥]"),
+    # 单独贴出来的口令：大小写、数字俱全，中间夹着两个以上符号
+    (rf"(?<!{_TOKEN})(?<![/=:])(?=\S{{0,64}}[a-z])(?=\S{{0,64}}[A-Z])(?=\S{{0,64}}\d)(?={_TOKEN}{{0,64}}[A-Za-z0-9][!@#$^&*][A-Za-z0-9]{_TOKEN}{{0,64}}?(?<=[A-Za-z0-9])[!@#$^&*][A-Za-z0-9])"
+     rf"{_TOKEN}{{10,64}}(?!{_TOKEN})(?![/=(\[{{<])", "[密钥]"),
     # 长随机串：同时含大小写和数字，路径和 UUID 不会命中
     (r"(?<![\w/-])(?=[\w-]*[a-z])(?=[\w-]*[A-Z])(?=[\w-]*\d)[A-Za-z0-9_-]{32,}(?![\w/-])", "[密钥]"),
     (r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "[邮箱]"),

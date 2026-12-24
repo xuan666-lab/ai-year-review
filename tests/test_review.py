@@ -33,9 +33,25 @@ class Redact(unittest.TestCase):
         for text, secret in cases.items():
             self.assertNotIn(secret, common.redact(text), text)
 
+    def test_passwords_without_label(self):
+        secret = "Zebra2024889!"
+        for text in ("203.0.113.9 root {} 再试试", "203.0.113.9:22 root {}看下能否连上", "203.0.113.9\nroot\n{}\n部署到这里", "服务器203.0.113.9 ubuntu {} 部署后端",
+                     "db.example.com:22 admin/{}", "ssh root@203.0.113.9 -p 2222 {}", "ssh -p 22 root@203.0.113.9 ubuntu {} 部署", "http://203.0.113.9:8000/login demo_owner {}", "账号 `demo_owner` / `{}`。",
+                     "(creds: `demo_owner` / `{}`)", "登录 demouser {}", "admin / {}", "| 账号 | 密码 |\n|---|---|\n| admin | {} |", "**密码**：{}", "密码 {}", "password `{}`"):
+            got = common.redact(text.format(secret))
+            self.assertNotIn("Zebra", got, text)
+            self.assertIn("[密钥]", got, text)
+            self.assertEqual(common.redact(got), got)
+        for text, secret in {"203.0.113.9 root 88886666": "88886666", "203.0.113.9 root hunter22": "hunter22", "账号 demo / demo1234": "demo1234", "密码 abc123": "abc123",
+                             "Kx*Qm^vT7RbnaW@PzL4C https://example.com/a": "Kx*Qm"}.items():
+            self.assertNotIn(secret, common.redact(text), text)
+
     def test_ordinary_text_kept(self):
         for text in ("时间戳 1700000000000 没问题", "提交 9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", "会话 12345678-90ab-4cde-8f01-234567890abc",
-                     "src/components/UserProfileCardContainer2.tsx 报错", "token 用量太高了", "GPT-5 和 Claude 比一下"):
+                     "src/components/UserProfileCardContainer2.tsx 报错", "token 用量太高了", "GPT-5 和 Claude 比一下",
+                     "https://example.com/docs using React18! 和 Node22", "from 203.0.113.9 port 51234 ssh2", "ssh root@example 之后跑 docker compose up", "203.0.113.9 root 登录不上",
+                     "换成 **Qwen3Max** 和 `UserCard.tsx#L120`", "密码 sha256 加盐", "登录 admin 后台看 dashboard", "chown root /data/app2", "账号密码不变，共 3 个账号",
+                     "/root/abc1234/run.sh 里的 root | sort", "登录 页面改成 React18 写", "| 0.94 / 1.26 / *0.98a** |", "schema.json` with `Abc2024", "https://example.com/a where BASE=/opt/App-2024/x"):
             self.assertEqual(common.redact(text), text)
 
     def test_idempotent(self):
@@ -85,6 +101,14 @@ class Normalize(unittest.TestCase):
         s = collect.build({"id": "a", "fallback_time": None, "sig": {}}, old, SINCE, UNTIL, set())
         self.assertEqual([p["text"] for p in s["prompts"]], ["今年的"])
         self.assertIsNone(collect.build({"id": "a", "fallback_time": None, "sig": {}}, old[:1], SINCE, UNTIL, set()))
+
+    def test_postponed_sessions_do_not_fail_sync(self):
+        retry = "sync: session needs retry: codex:a (/x): could not read the Codex session it was forked from (b)\nsync: 2 sessions need retry: codex:a (/x)\n"
+        done = "file sync: 9 files (8 synced, 1 skipped, {} failed) in 9ms\n"
+        self.assertEqual(collect.postponed(retry + done.format(0)), 2)
+        self.assertEqual(collect.postponed(retry.replace("2 sessions need", "1 session needs") + done.format(0) + "sync operation: canceled=false errors=0 deferred=1"), 1)
+        for log in (retry + done.format(1), done.format(0), retry, retry + done.format(0) + "sync operation: errors=3 deferred=1", ""):
+            self.assertEqual(collect.postponed(log), 0, log)
 
     def test_schema_mismatch_is_reported(self):
         folder = Path(HOME.name) / "agentsview"

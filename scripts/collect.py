@@ -59,6 +59,16 @@ REQUIRED = {
 
 
 # ---------- agentsview ----------
+def postponed(log):
+    """同步以失败退出、但没有一个文件读失败时，返回留待重试的会话数；其他情况返回 0。
+
+    上级会话已不在本机的分叉会话会一直留待重试，agentsview 因此每次都返回失败，其实其余会话都已写入。"""
+    failed = re.findall(r"file sync: .*?(\d+) failed\)", log)
+    errors = re.findall(r"sync operation: .*?\berrors=(\d+)", log)
+    waiting = re.findall(r"sync: (\d+) sessions? needs? retry", log)
+    return int(waiting[-1]) if waiting and failed and not any(map(int, failed + errors)) else 0
+
+
 def agentsview(*args, capture=False):
     if not shutil.which("uvx"):
         die("需要 uv（提供 uvx 命令）来运行固定版本的 agentsview，安装方法见 https://docs.astral.sh/uv/")
@@ -70,7 +80,15 @@ def agentsview(*args, capture=False):
         config.write_text('archive_content = "transcripts"\ndisable_update_check = true\n\n[agents.workbuddy]\n'
                           'dirs = ["~/.workbuddy/projects", "~/.workbuddy-ai/projects"]\n')
     env = {**os.environ, "AGENTSVIEW_DATA_DIR": str(data), "AGENTSVIEW_NO_DAEMON": "1", "AGENTSVIEW_TELEMETRY_ENABLED": "0"}
+    log = data / "debug.log"
+    before = log.stat().st_size if log.exists() else 0
     r = subprocess.run(["uvx", AGENTSVIEW, *args], env=env, text=True, stdout=subprocess.PIPE if capture else None)
+    if r.returncode and args[0] == "sync" and log.exists():
+        written = log.read_bytes()
+        n = postponed(written[before if before <= len(written) else 0:].decode("utf-8", "replace"))   # 日志轮转后从头读
+        if n:
+            print(f"有 {n} 个会话没读完整，多半是它的上级会话已不在本机；其余会话都已读入，继续。上面的 fatal 可以忽略。")
+            return r.stdout
     if r.returncode:
         die(f"agentsview {args[0]} 失败（退出码 {r.returncode}），上面有它的报错")
     return r.stdout
