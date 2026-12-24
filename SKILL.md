@@ -69,6 +69,7 @@ python3 $S/analyze.py merge                # 校验并入缓存；有缺的会�
 
 ```bash
 python3 $S/analyze.py asks                 # 列出反复交代的要求 -> 读完写 themes.json
+python3 $S/turns.py                        # 量每次请求从发出到做完的耗时（只读会话原文件，不输出内容）
 python3 $S/analyze.py metrics              # 打印全部可引用的指标
 ```
 

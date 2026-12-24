@@ -7,7 +7,7 @@ import argparse, html, math, os, re, shutil, subprocess, tempfile
 from datetime import datetime
 from pathlib import Path
 
-from analyze import KINDS, MEDALS, MIN_N, complete_labels, load_sessions, squash
+from analyze import KINDS, MEDALS, MIN_N, complete_labels, load_sessions, minutes, squash
 from common import die, load_json, local, redact
 
 TOPICS = {"focus": "精力去了哪里", "tools": "不同工具各干什么", "collab": "怎么和 AI 协作",
@@ -184,6 +184,19 @@ class Report:
         return figure("跑得最久的那一成交代，至少能让 AI 连续干多少分钟", f"按月统计。消息间隔超过 10 分钟只算 10 分钟；某月不足 {MIN_N} 次交代就空着。",
                       f'<div class="bars tall">{bars}</div><div class="bars tick">{self.ticks("月")}</div>')
 
+    def longest(self):
+        rows = [r for r in self.charts.get("longest", {}).get("rows", []) if r["sid"] in self.sessions]
+        if len(rows) < 3:
+            return ""
+        self.cited.update(dict.fromkeys(r["sid"] for r in rows))
+        top, body = max(r["took"] for r in rows), ""
+        for r in rows:
+            begin, work = local(r["start"]), min(r["work"], r["took"])
+            body += (f'<tr><td><a href="#{r["sid"]}">{esc(self.labels[r["sid"]]["goal"])}</a><small>{begin.year}年{begin.month}月{begin.day}日 {begin:%H:%M} 发出，{esc(self.sessions[r["sid"]]["tool"])}</small>'
+                     f'<div class="dur"><i style="width:{work / top * 100:.1f}%"></i><i class="thin" style="width:{(r["took"] - work) / top * 100:.1f}%"></i></div></td><td class="n">{minutes(r["took"])}</td></tr>')
+        return figure(f"从发出请求到做完，最久的 {len(rows)} 件事", "后台任务、子 agent 和派出去的 worker 都算在内，等你回答的时间不算。深色是主会话自己在干活，浅色是在等它们。"
+                      "同一个会话只列最久的一次。只量得出 Claude Code 和 Codex。", f'<table class="long"><tbody>{body}</tbody></table>')
+
     def length(self):
         rows = self.charts["length"]
         if any(r["rework"] is None for r in rows):
@@ -340,6 +353,8 @@ class Report:
             notes.append(f"{esc('、'.join(untimed))} 有会话不带逐条时间，不计入时长、作息和并行度。")
         if no_tokens:
             notes.append(f"{esc('、'.join(no_tokens))} 没有 token 记录。")
+        if self.charts.get("longest", {}).get("rows"):
+            notes.append(f"最久的请求是从 {self.charts['longest']['sessions']:,} 个 Claude Code 和 Codex 会话的原文件里量的；另有 {self.charts['longest']['unfinished']:,} 次请求被打断或没有收尾，没算进去。")
         notes += ["工作类型、结果和摩擦由语言模型读会话摘要后判断，没有逐条人工核对；数量和比例由脚本统计。",
                   "存档不保留工具输出，工具报错次数会偏少，只供归类参考，不作为结论。",
                   "图中的相关关系不等于因果。没有做费用统计：订阅制用户按公开价估出来的费用参考意义不大。"]
@@ -362,7 +377,7 @@ class Report:
             self.opening(), self.top3(), self.game(),
             self.section("focus", self.month_rows(c["projects"], "每个项目每个月发了多少条消息", "所有行共用一个刻度，深色是该项目最忙的月份。")),
             self.section("tools", self.matrix() + self.month_rows(c["tools"], "每个月的会话分给了谁", "柱高是当月占比，深色是该工具占比最高的月份，右侧是全年会话数。", share=True)),
-            self.section("collab", self.heat() + self.runs() + self.length()),
+            self.section("collab", self.longest() + self.heat() + self.runs() + self.length()),
             self.section("friction", self.friction() + self.theme_table()),
             self.section("results"), self.section("changes"), self.appendix(sources)])
 

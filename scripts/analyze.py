@@ -450,6 +450,18 @@ def compute(run, info, rows, owners, labels, themes):
     if len(known) > 1:
         m.add("run.p90.first", known[0][1], f"{known[0][1]:.0f} 分钟", f"{known[0][0]} 最长的一成交代至少跑多久")
         m.add("run.p90.last", known[-1][1], f"{known[-1][1]:.0f} 分钟", f"{known[-1][0]} 最长的一成交代至少跑多久")
+    # 从发出请求到做完（turns.py 量的，没跑过就没有这一块）
+    mine, turns = {s["sid"] for s in owners}, load_json(run / "turns.json", {})
+    took = [r for r in turns.get("requests", []) if r["sid"] in mine]
+    best = {}
+    for r in took:                              # 已按耗时从长到短排好，每个会话留最久的一次
+        best.setdefault(r["sid"], r)
+    charts["longest"] = {"rows": list(best.values())[:10], **{k: turns.get(k, 0) for k in ("sessions", "unfinished")}}
+    if len(took) >= MIN_N:
+        m.add("request.longest", took[0]["took"], minutes(took[0]["took"]), "从发出请求到做完，最久的一次（含等后台任务和 worker）")
+        m.add("request.median", quantile([r["took"] for r in took], .5), minutes(quantile([r["took"] for r in took], .5)), "从发出请求到做完的中位数")
+        over = sum(r["took"] >= 3600 for r in took)
+        m.add("request.over_hour", over, f"{over:,} 次请求做了 1 小时以上", "整句可直接引用")
     # 并行
     slots = Counter(b for s in owners for b in s["buckets"])
     if len(slots) >= MIN_N:
