@@ -73,6 +73,13 @@ class Normalize(unittest.TestCase):
         copy = collect.build(meta("b"), msgs, SINCE, UNTIL, seen)
         self.assertEqual((copy["prompts"], copy["copied"]), ([], True))
 
+    def test_tokens_counted_once(self):
+        row = lambda mid, ts, out: {"timestamp": ts, "claude_message_id": mid, "token_usage": out and json.dumps({"input_tokens": 1, "cache_read_input_tokens": 100, "output_tokens": out})}
+        seen, rows = set(), [row("", "2026-03-02T10:00:00Z", None), row("m1", "2026-03-02T10:01:00Z", 9), row("", "2026-03-02T10:02:00Z", 19), row("m0", "2025-03-02T10:00:00Z", 9)]
+        self.assertEqual(collect.tokens_used(rows, SINCE, UNTIL, seen), 110 + 120)
+        self.assertEqual(collect.tokens_used(rows, SINCE, UNTIL, seen), 0)   # 续接时整段抄写
+        self.assertIsNone(collect.tokens_used(rows[:1], SINCE, UNTIL, seen))
+
     def test_range(self):
         old = [("user", SINCE - 100, "去年的", 0, 0), ("user", SINCE + 100, "今年的", 0, 0)]
         s = collect.build({"id": "a", "fallback_time": None, "sig": {}}, old, SINCE, UNTIL, set())
@@ -137,6 +144,37 @@ class Imports(unittest.TestCase):
                              ({**self.good, "text": " "}, "第 2 行缺少字段：text"), ("[1]", "第 2 行缺少字段")):
             with self.assertRaisesRegex(ValueError, message):
                 self.parse(self.good, row)
+
+
+class Game(unittest.TestCase):
+    def test_voyage(self):
+        for tokens, reached in ((100, "还没跑完一场马拉松"), (5e4, "够跑一场马拉松"), (4.1e7, "够绕地球一圈"), (3.844e8, "已经飞过月球"), (6e12, "已经飞过冥王星"), (9e13, "已经飞过一光天")):
+            self.assertEqual(analyze.voyage(tokens)["reached"], reached)
+
+    def test_every_position_can_be_drawn(self):
+        report = object.__new__(render.Report)
+        report.values = {"tokens.all": {"text": "若干"}}
+        for tokens in (1, *(d for _, d in analyze.STOPS), 9e13):
+            report.charts = {"voyage": analyze.voyage(tokens), "badges": analyze.badges([], [7200], 0)}
+            page = report.game()
+            self.assertIn("8 枚徽章，点亮了 1 枚", page)
+            self.assertLessEqual(float(page.split("--x:")[1].split("%")[0]), 100)
+            self.assertNotIn("差 -", page)
+        report.charts = {"badges": analyze.badges([], [], 0)}
+        self.assertEqual(report.game(), "")   # 没有 token 记录、一枚都没亮，整节不出现
+
+    def test_badges(self):
+        day = lambda d, h=10: common.day_start(d) + h * 3600
+        said = [(day("2026-02-27"), "继续"), (day("2026-02-28"), "继续吧。"), (day("2026-03-01", 3), "继续优化登录页"), (day("2026-03-05"), "谢谢，辛苦了"), (None, "你好")]
+        got = {b["key"]: b for b in analyze.badges([{"t": t, "n": len(x), "text": x} for t, x in said], [7200], 3)}
+        self.assertIn("连续 3 天", got["streak"]["text"])
+        self.assertIn("“继续” 2 次", got["nudge"]["text"])
+        self.assertIn("道谢 1 次", got["thanks"]["text"])
+        self.assertIn("发出 1 条", got["night"]["text"])
+        self.assertEqual((got["run"]["tier"], got["run"]["next"], got["thanks"]["next"]), (2, "到 8 小时升金牌", "到 10 次点亮"))
+        self.assertEqual((got["thanks"]["left"], got["run"]["left"], got["night"]["levels"]), ("还差 9 次点亮", "还差 6 小时升金牌", ["50 条", "500 条", "2,000 条"]))
+        self.assertAlmostEqual(got["run"]["along"], 2 / 3)   # 刚到银牌，走完三级里的两级
+        self.assertEqual(len(analyze.badges([], [], 0)), 8)
 
 
 class Pipeline(unittest.TestCase):
@@ -208,6 +246,7 @@ class Pipeline(unittest.TestCase):
         self.assertIn("共 30 个", page)
         self.assertIn("100% 做完，用的是 GPT-5", page)
         self.assertIn("说过 30 次", page)
+        self.assertIn("<b data-count>100%</b>", page)
         self.assertIn("先问 3 个问题 &lt;b&gt;", page)
         self.assertNotIn("{{", page)
         self.assertNotRegex(page, r"%%\w+%%")

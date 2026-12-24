@@ -13,11 +13,27 @@ It does not stop at token counts. It answers:
 - Where you keep redoing things, and which instructions you keep repeating
 - What to change next, as rules, skills and automations you can paste
 
-![Report opening: headline, key numbers and three findings](docs/overview.png)
+**The three findings that matter most**
+
+![Three finding cards are dealt out while their numbers count up](docs/cards.gif)
+
+**Playthrough stats**: count each token as one metre and see which planet you reached, then light up 8 badges earned from real data
+
+![A rocket flies along the planets, then badges light up one by one](docs/game.gif)
+
+Click any badge to see how it is counted and how far the next level is:
+
+![Clicking a badge opens a panel where the medal spins, lands and glows](docs/badge.gif)
+
+**Which tool finishes which kind of work**
 
 ![Completion rate by tool and type of work, and monthly share per tool](docs/tools.png)
 
-The screenshots use synthetic data. Full sample: [PDF](docs/sample-report.pdf), [HTML](docs/sample-report.html) (download it and open it in a browser).
+**When you work, how long you let the AI run, and how long your requests are**
+
+![Weekly activity heatmap, longest unattended runs per month, and request length vs. rework](docs/collab.png)
+
+The images use synthetic data. Full sample: [PDF](docs/sample-report.pdf), [HTML](docs/sample-report.html) (download it and open it in a browser to see the animations). The PDF is static, and the page does not animate if your system asks for reduced motion.
 
 ## Install
 
@@ -69,6 +85,7 @@ Paths and verification level per tool: [references/sources.md](references/source
 - **Every conclusion cites evidence.** Cited sessions must exist, and quotes must match your words exactly.
 - **No partial reports.** One unclassified session is enough to stop the run.
 - **No percentages from small samples.** Below 20 sessions, no ratio is produced.
+- **The fun part is real data too.** The voyage and badges are computed by scripts and kept in their own section, apart from the conclusions. Tokens include input, cache and output, plus automated runs; tools without token records are not counted.
 
 Type of work, outcome and causes of rework are judged by the model and not checked by hand. The report's appendix says so too.
 
@@ -100,7 +117,7 @@ ai-year-review/
 ├── references/     source list, labelling guide, how to write findings, import format
 ├── assets/         report template
 ├── tests/          unit tests and sample data generator
-└── docs/           sample report and screenshots
+└── docs/           sample report, screenshots and GIFs
 ```
 
 ## License

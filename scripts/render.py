@@ -3,17 +3,36 @@
 
   render.py [--out 目录] [--no-pdf]
 """
-import argparse, html, os, re, shutil, subprocess, tempfile
+import argparse, html, math, os, re, shutil, subprocess, tempfile
 from datetime import datetime
 from pathlib import Path
 
-from analyze import KINDS, MIN_N, complete_labels, load_sessions, squash
+from analyze import KINDS, MEDALS, MIN_N, complete_labels, load_sessions, squash
 from common import die, load_json, local, redact
 
 TOPICS = {"focus": "精力去了哪里", "tools": "不同工具各干什么", "collab": "怎么和 AI 协作",
           "friction": "哪里在反复返工", "results": "做成了什么，搁下了什么", "changes": "接下来可以改的事"}
 KIND_OF_CHANGE = ("规则", "skill", "自动化")
 esc = lambda t: html.escape(str(t), quote=True)
+
+PLANETS = {"出发": ("#4f9fd6", 20), "地球一圈": ("#4f9fd6", 20), "月球": ("#cfd4d8", 14), "金星": ("#e3c58a", 21), "火星": ("#d0714c", 18), "太阳": ("#ffc94d", 36), "木星": ("#d9a877", 32),
+           "土星": ("#e6cf9a", 26), "天王星": ("#9fd8dc", 23), "海王星": ("#6b97e3", 23), "冥王星": ("#c9b6a3", 12)}
+ROCKET = ('<svg viewBox="0 0 48 24" aria-hidden="true"><path fill="#ffb84d" d="M13 8 1 12l12 4z"/><path fill="#0b5f73" d="m17 7-6-5h9l5 5zM17 17l-6 5h9l5-5z"/>'
+          '<path fill="#fff" d="M13 7h17c8 0 14 3 17 5-3 2-9 5-17 5H13z"/><circle cx="32" cy="12" r="2.6" fill="#0b5f73"/></svg>')
+HOW = {  # 徽章浮层里的口径说明
+    "night": "只数凌晨 0 点到 5 点之间，你自己发出的消息。", "streak": "中间有一天没发消息，就从头再算。", "busy": "你自己一天里发出的消息，不含自动任务。",
+    "words": "你发给 AI 的全部文字，粘贴进去的也算。", "run": "从一句交代到下一句之间，AI 干活的时间。中途停顿超过 10 分钟只算 10 分钟。",
+    "parallel": "同一个 5 分钟里，有动静的会话数。", "nudge": "整句就是“继续”“接着做”这类话才算。", "thanks": "100 字以内，带“谢谢”“辛苦了”这类话的消息。"}
+ICONS = {  # 24×24 线条图标
+    "lock": '<rect x="5.5" y="11" width="13" height="9" rx="2"/><path d="M8.5 11V8a3.5 3.5 0 0 1 7 0v3"/>',
+    "night": '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>', "streak": '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M8 3v4M16 3v4m-7.5 8 2.5 2.5 4.5-4.5"/>',
+    "busy": '<path d="M13 3 5 14h6l-1 7 8-11h-6z"/>', "words": '<path d="M4 5h16v11H11l-5 4v-4H4zM8 9h8M8 12h5"/>', "run": '<circle cx="12" cy="13" r="7.5"/><path d="M12 9v4l3 2M10 2.5h4"/>',
+    "parallel": '<path d="m12 3 9 5-9 5-9-5zM3 12.5l9 5 9-5M3 17l9 5 9-5"/>', "nudge": '<path d="m4 6 7 6-7 6zM13 6l7 6-7 6z"/>', "thanks": '<path d="M12 20S4 15 4 9.3A4.3 4.3 0 0 1 12 7a4.3 4.3 0 0 1 8 2.3C20 15 12 20 12 20z"/>'}
+
+
+def distance(m):
+    km = m / 1000
+    return f"{km / 1e8:,.1f} 亿公里" if km >= 1e8 else f"{km / 1e4:,.0f} 万公里" if km >= 1e5 else f"{km:,.0f} 公里"
 
 
 class Problems(list):
@@ -77,6 +96,13 @@ class Report:
         links = "；".join(f'<a href="#{s}">{esc(self.brief(s))}</a>' for s in shown)
         more = f" 等 {len(sids)} 个会话" if len(sids) > len(shown) else ""
         return f'<p class="src">依据：{links}{more}</p>'
+
+    def chips(self, refs, where):
+        """卡片里地方小，只写日期和工具，悬停看目标，点开跳到附录。"""
+        self.evidence(refs, where)  # 校验并登记
+        sids = list(dict.fromkeys(s for ref in refs or [] for s in self.themes.get(ref, [ref]) if s in self.sessions))
+        links = "".join(f'<a href="#{s}" title="{esc(self.labels[s]["goal"])}">{esc(self.brief(s).split("，")[0])}</a>' for s in sids[:3])
+        return f'<p class="chips"><span>依据</span>{links}{f"<span>等 {len(sids)} 个</span>" if len(sids) > 3 else ""}</p>'
 
     def brief(self, sid):
         s = self.sessions[sid]
@@ -242,9 +268,60 @@ class Report:
             where = f"top3[{i - 1}]"
             if not _HOLDER.search(str(t.get("title")) + str(t.get("body"))):
                 self.problems.append(f"{where}: 至少要引用一个指标")
-            out += (f'<div class="find"><i>{i}</i><div><h3>{self.text(t.get("title"), where)}</h3>{self.paragraphs(t.get("body"), where)}'
-                    f'<p class="so">{self.text(t.get("so_what"), where + ".so_what")}</p>{self.evidence(t.get("evidence"), where)}</div></div>')
-        return f'<section id="top3"><p class="topic">最重要的三个发现</p><h2>{self.text(self.f.get("top3_title"), "top3_title")}</h2>{out}</section>'
+            # 正面的大数字取第一个引用到的指标：先看标题，再看正文
+            keys = [html.unescape(k) for k in _HOLDER.findall(" ".join([str(t.get("title")), *([t["body"]] if isinstance(t.get("body"), str) else t.get("body") or [])]))]
+            key = self.values.get(keys[0]) if keys else None
+            face = ""
+            if key:
+                meter = f'<em><u style="width:{key["value"] * 100:.0f}%"></u></em>' if key["text"].endswith("%") else ""
+                face = f'<b data-count>{esc(key["text"])}</b><span>{esc(key["label"])}</span>{meter}'
+            out += (f'<article class="card" style="--i:{i - 2}"><div class="face"><i>{i}</i>{face}</div><div class="txt"><h3>{self.text(t.get("title"), where)}</h3>'
+                    f'{self.paragraphs(t.get("body"), where)}<p class="so">{self.text(t.get("so_what"), where + ".so_what")}</p>{self.chips(t.get("evidence"), where)}</div></article>')
+        return f'<section id="top3" class="wide"><p class="topic">最重要的三个发现</p><h2>{self.text(self.f.get("top3_title"), "top3_title")}</h2><div class="cards" data-in>{out}</div></section>'
+
+    # ---------- 通关记录：全部由脚本生成，不用写进 findings ----------
+    def voyage(self):
+        v = self.charts.get("voyage")
+        if not v:
+            return "", ""
+        n, stops = v["passed"], [{"name": "出发", "at": 1}, *v["stops"]]
+        first = max(0, min(n - 3, len(stops) - 7))   # 只画附近 7 站，n 是当前所在的那一站
+        near = stops[first:first + 7]
+        here = n - first
+        if n + 1 < len(stops):
+            a, b = stops[n]["at"], stops[n + 1]["at"]
+            here += min(.8, max(.2, math.log(max(v["tokens"], a) / a) / math.log(b / a)))
+            ahead = f'下一站：<b>{stops[n + 1]["name"]}</b>，还差 {distance(b - v["tokens"])}'
+        else:
+            ahead = "这条航线上的站都飞完了"
+        spot = here / (len(near) - 1) * 100
+        marks = ""
+        for k, s in enumerate(near):
+            color, size = PLANETS.get(s["name"], ("#8fb3bd", 11))
+            at = k / (len(near) - 1) * 100
+            marks += (f'<span class="stop{" on" if k <= here else ""}{" ring" if s["name"] == "土星" else ""}" style="left:{at:.2f}%;--c:{color};--s:{size}px;--t:{at / spot if spot else 0:.2f}">'
+                      f'<i></i>{s["name"]}</span>')
+        light = v["tokens"] / 299792458
+        beam = f"，光也要跑 {light / 60:,.0f} 分钟" if 120 <= light < 7200 else f"，光也要跑 {light / 3600:,.1f} 小时" if light >= 7200 else ""
+        panel = (f'<div class="voyage" data-in style="--x:{spot:.2f}%"><p class="dist"><b data-count>{distance(v["tokens"])}</b></p>'
+                 f'<p>{esc(self.values["tokens.all"]["text"])}个 token，1 个算 1 米{beam}。</p>'
+                 f'<div class="route"><div class="line-all"></div><div class="trail"></div>{marks}<div class="ship">{ROCKET}</div></div><p class="ahead">{ahead}</p></div>'
+                 f'<p class="src">token 包括读入、缓存和输出，也包括自动任务和子 agent，没有记录的工具不算。行星距离取平均轨道半径和地球之差，站与站的间隔没有按比例画。</p>')
+        return f'1 个 token 算 1 米，{v["reached"]}', panel
+
+    def game(self):
+        items, (title, panel) = self.charts.get("badges") or [], self.voyage()
+        lit, gold = sum(b["tier"] > 0 for b in items), sum(b["tier"] == 3 for b in items)
+        if not panel and not lit:
+            return ""
+        cells = "".join(f'<li class="t{b["tier"]}"><span class="medal"><svg viewBox="0 0 24 24" aria-hidden="true">{ICONS[b["key"] if b["tier"] else "lock"]}</svg></span><b>{b["name"]}</b>'
+                        f'<em>{MEDALS[b["tier"] - 1] + "牌" if b["tier"] else "未点亮"}</em><p>{esc(b["text"])}</p><u><i style="width:{b["to_next"] * 100:.0f}%"></i></u><small>{esc(b["next"])}</small>'
+                        f'<template><div class="ladder" style="--x:{b["along"] * 100:.0f}%"><u><i></i></u>'
+                        + "".join(f'<span class="{"on" if k < b["tier"] else ""}">{m}牌<small>{esc(v)}</small></span>' for k, (m, v) in enumerate(zip(MEDALS, b["levels"])))
+                        + f'</div><p class="left">{esc(b["left"])}</p><p class="how">{HOW[b["key"]]}</p></template></li>' for b in items)
+        summary = f"{len(items)} 枚徽章，点亮了 {lit} 枚" + (f"，其中 {gold} 枚金牌" if gold else "")
+        return (f'<section id="game" class="wide"><p class="topic">通关记录</p><h2>{title or summary}</h2>{panel}'
+                + (f'<h3 class="gap">{summary}</h3>' if title else "") + f'<ul class="badges" data-in>{cells}</ul></section>')
 
     def appendix(self, sources):
         c = self.charts
@@ -280,7 +357,7 @@ class Report:
     def body(self, sources):
         c = self.charts
         return "".join([
-            self.opening(), self.top3(),
+            self.opening(), self.top3(), self.game(),
             self.section("focus", self.month_rows(c["projects"], "每个项目每个月发了多少条消息", "所有行共用一个刻度，深色是该项目最忙的月份。")),
             self.section("tools", self.matrix() + self.month_rows(c["tools"], "每个月的会话分给了谁", "柱高是当月占比，深色是该工具占比最高的月份，右侧是全年会话数。", share=True)),
             self.section("collab", self.heat() + self.runs() + self.length()),
@@ -289,7 +366,7 @@ class Report:
 
 
 def figure(caption, note, inner):
-    return f"<figure><figcaption>{caption}<small>{note}</small></figcaption>{inner}</figure>"
+    return f"<figure data-in><figcaption>{caption}<small>{note}</small></figcaption>{inner}</figure>"
 
 
 def hbars(rows):
@@ -324,7 +401,7 @@ def to_pdf(page, target):
         # Chrome 写完 PDF 后偶尔不退出，所以以文件是否生成为准
         try:
             subprocess.run([chrome, "--headless", "--disable-gpu", "--no-first-run", f"--user-data-dir={profile}", "--no-pdf-header-footer",
-                            f"--print-to-pdf={target}", page.as_uri()], capture_output=True, timeout=120)
+                            f"--print-to-pdf={target}", page.as_uri() + "#static"], capture_output=True, timeout=120)
         except subprocess.TimeoutExpired:
             pass
     return f"PDF：{target}" if target.exists() and target.stat().st_size else "Chrome 没有生成 PDF，请用浏览器打开 HTML 后打印"

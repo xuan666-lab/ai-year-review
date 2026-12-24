@@ -72,6 +72,8 @@ python3 $S/analyze.py asks                 # 列出反复交代的要求 -> 读�
 python3 $S/analyze.py metrics              # 打印全部可引用的指标
 ```
 
+“通关记录”一节（token 航程和徽章）由脚本自动生成，不用写。
+
 按 [findings.md](references/findings.md) 写 `$W/run-*/themes.json` 和 `findings.json`。动笔前回看证据会话的摘要，确认它真的支持那条结论。
 
 ### 6. 出报告并检查
@@ -80,7 +82,7 @@ python3 $S/analyze.py metrics              # 打印全部可引用的指标
 python3 $S/render.py                       # 默认输出到本次运行目录；--out 指定别处
 ```
 
-校验不通过会一次列出所有问题，逐条改 `findings.json`，不要改脚本绕过。生成后亲眼看一遍：桌面宽度、390 像素宽、PDF 每一页，确认没有重叠、截断、空白页，也没有残留的人名、账号或密钥。没有 Chrome 时，请用户用浏览器打开后打印。
+校验不通过会一次列出所有问题，逐条改 `findings.json`，不要改脚本绕过。生成后亲眼看一遍：桌面宽度、390 像素宽、PDF 每一页，确认没有重叠、截断、空白页（截图时网址后加 `#static` 关掉动效，否则会截到动画半途），也没有残留的人名、账号或密钥。没有 Chrome 时，请用户用浏览器打开后打印。
 
 ## 交付
 

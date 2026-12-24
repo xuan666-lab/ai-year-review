@@ -252,6 +252,64 @@ def asks():
     print(f"{len(ordered)} 条不同的要求 -> {run / 'asks.txt'}（编号、会话数、原文）\n读完后把同一件事合并，写 {run / 'themes.json'}")
 
 
+# ---------- 航程与徽章 ----------
+# 离地球多少米。行星取平均轨道半径和地球之差（NASA Planetary Fact Sheet）
+STOPS = [("马拉松", 42195), ("北京到上海", 1.07e6), ("地球一圈", 4.0075e7), ("月球", 3.844e8), ("金星", 4.14e10), ("火星", 7.84e10), ("太阳", 1.496e11),
+         ("木星", 6.289e11), ("土星", 1.2824e12), ("天王星", 2.7174e12), ("海王星", 4.3654e12), ("冥王星", 5.7568e12), ("一光天", 2.59e13)]
+ON_EARTH = ("够跑一场马拉松", "够从北京走到上海", "够绕地球一圈")
+MEDALS = ("铜", "银", "金")
+NUDGE = re.compile(r"(请|好的?|嗯)?[，, ]*(继续|接着(来|做|干)?|go on|continue|keep going|carry on)(吧|做|干|执行)?[。.!！~ ]*", re.I)
+THANKS = re.compile(r"谢谢|多谢|感谢|辛苦了|\bthank(s| you)\b|\bthx\b", re.I)
+
+
+def voyage(tokens):
+    """1 个 token 算 1 米：已经过了哪几站，下一站还差多远。"""
+    passed = [i for i, (_, d) in enumerate(STOPS) if tokens >= d]
+    n = len(passed)
+    reached = "还没跑完一场马拉松" if not n else ON_EARTH[n - 1] if n <= len(ON_EARTH) else f"已经飞过{STOPS[n - 1][0]}"
+    return {"tokens": tokens, "stops": [{"name": k, "at": d} for k, d in STOPS], "passed": n, "reached": reached}
+
+
+def longest_streak(days):
+    best = run = 0
+    last = None
+    for d in sorted(days):
+        run = run + 1 if last and (d - last).days == 1 else 1
+        best, last = max(best, run), d
+    return best
+
+
+def badge(key, name, value, levels, text, unit, show=lambda v: f"{v:,}"):
+    """levels 是铜银金的门槛；to_next 是到下一枚的进度，满级为 1。"""
+    tier = sum(value >= x for x in levels)
+    goal = levels[tier] if tier < len(levels) else None
+    base = levels[tier - 1] if tier else 0
+    return {"key": key, "name": name, "tier": tier, "text": text, "to_next": value / goal if goal else 1,
+            "next": f"到 {show(goal)}{unit}{f'升{MEDALS[tier]}牌' if tier else '点亮'}" if goal else "已满级",
+            "levels": [show(x) + unit for x in levels], "along": (tier + (value - base) / (goal - base)) / len(levels) if goal else 1,
+            "left": f"还差 {show(goal - value)}{unit}{f'升{MEDALS[tier]}牌' if tier else '点亮'}" if goal else "三级都拿到了"}
+
+
+def badges(prompts, runs, peak):
+    when = [local(p["t"]) for p in prompts if p["t"]]
+    per_day = Counter(d.date() for d in when)
+    day, most = max(per_day.items(), key=lambda x: (x[1], x[0]), default=(None, 0))
+    night, streak = sum(d.hour < 5 for d in when), longest_streak(per_day)
+    words, nudges = sum(p["n"] for p in prompts), sum(bool(NUDGE.fullmatch(p["text"])) for p in prompts)
+    thanks = sum(p["n"] <= 100 and bool(THANKS.search(p["text"])) for p in prompts)
+    longest = int(max(runs, default=0) // 60)
+    span = lambda v: f"{v} 分钟" if v < 90 else f"{v / 60:.1f}".removesuffix(".0") + " 小时"
+    wan = lambda v: f"{v:,}" if v < 10000 else f"{v / 1e4:,.0f} 万"
+    return [badge("night", "夜猫子", night, (50, 500, 2000), f"凌晨 0 点到 5 点发出 {night:,} 条消息", " 条"),
+            badge("streak", "连续打卡", streak, (7, 30, 100), f"最长连续 {streak} 天和 AI 说话", " 天"),
+            badge("busy", "火力全开", most, (50, 150, 400), f"最忙的一天是 {day.month} 月 {day.day} 日，发了 {most:,} 条" if day else "还没有带时间的消息", " 条"),
+            badge("words", "话痨", words, (100000, 1000000, 5000000), f"发给 AI {wan(words)}字，够写 {words / 1e5:,.0f} 本 10 万字的书" if words >= 1e5 else f"发给 AI {wan(words)}字", "字", wan),
+            badge("run", "放手大师", longest, (30, 120, 480), f"一次交代，AI 最久连续干了 {span(longest)}", "", span),
+            badge("parallel", "多线作战", peak, (2, 4, 8), f"最多同时有 {peak} 个会话在干活", " 个"),
+            badge("nudge", "催更专家", nudges, (20, 200, 1000), f"单说一句“继续” {nudges:,} 次", " 次"),
+            badge("thanks", "彬彬有礼", thanks, (10, 100, 500), f"对 AI 道谢 {thanks:,} 次", " 次")]
+
+
 # ---------- 指标 ----------
 def pct(x):
     return f"{x * 100:.0f}%"
@@ -310,6 +368,10 @@ def compute(run, info, rows, owners, labels, themes):
     m.add("hours", active // 3600, f"{active // 3600:,} 小时", "会话活跃时长合计（间隔超过 10 分钟只算 10 分钟）")
     tokens = sum(s["tokens"] or 0 for s in owners)
     m.add("tokens", tokens, f"{tokens / 1e8:.1f} 亿" if tokens >= 1e8 else f"{tokens / 1e4:,.0f} 万", "输出 token，只含有记录的工具")
+    used = sum(s.get("used") or 0 for s in rows)
+    if used:
+        m.add("tokens.all", used, f"{used / 1e8:,.1f} 亿" if used >= 1e8 else f"{used / 1e4:,.0f} 万", "读入、缓存和输出的 token 合计，含自动任务和子 agent，只含有记录的工具")
+        charts["voyage"] = voyage(used)
     tools, projects = by(lambda s: s["tool"]), by(lambda s: s["project"] or "（无项目）")
     m.add("tools", len(tools), label="用过的工具数")
     m.add("projects", len([p for p in projects if p != "（无项目）"]), label="涉及的项目数")
@@ -391,13 +453,14 @@ def compute(run, info, rows, owners, labels, themes):
     if len(slots) >= MIN_N:
         m.ratio("parallel.share", sum(n > 1 for n in slots.values()), len(slots), "同时开着两个以上会话干活的时间占比")
         m.add("parallel.peak", max(slots.values()), label="同一个 5 分钟里最多几个会话在动")
+    charts["badges"] = badges([p for _, p in prompts], runs, max(slots.values(), default=0))
     # 需求长短与返工
     charts["length"] = []
     for name, low, high in (("20 字以内", 0, 20), ("21 到 100 字", 20, 100), ("101 到 400 字", 100, 400), ("400 字以上", 400, 10 ** 9)):
         g = [s for s in owners if low < s["prompts"][0]["n"] <= high]
         rate = rework_rate(g, labels)
         charts["length"].append({"name": name, "n": len(g), "rework": rate})
-        m.add(f"length.{name}.rework", rate, rate is not None and pct(rate), f"首条需求{name}的返工率")
+        m.add(f"length.{name}.rework", rate, rate is not None and pct(rate), f"首条需求 {name}的返工率")
     # 摩擦与结果
     charts["friction"] = []
     for f in FRICTIONS:
@@ -424,7 +487,7 @@ def compute(run, info, rows, owners, labels, themes):
         c = Counter(s["kind"] for s in g)
         charts["coverage"].append({"tool": tool, **{k: c[k] for k in KINDS}, "first": f"{local(min(s['start'] for s in g)):%Y-%m-%d}",
                                    "last": f"{local(max(s['start'] for s in g)):%Y-%m-%d}", "untimed": sum(not s["timed"] for s in g),
-                                   "summary_only": sum(s["summary_only"] for s in g), "no_tokens": all(s["tokens"] is None for s in g)})
+                                   "summary_only": sum(s["summary_only"] for s in g), "no_tokens": all(s.get("used") is None for s in g)})
     charts["origin"] = [{"kind": KINDS[k], "why": w, "n": n} for (k, w), n in Counter((s["kind"], s["why"]) for s in rows).most_common()]
     return {"meta": {**info, "demo": load_json(run / "demo.json", False)}, "values": m, "charts": charts}
 

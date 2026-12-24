@@ -53,7 +53,7 @@ REQUIRED = {
     "sessions": "id project agent entrypoint session_kind session_name display_name started_at ended_at file_mtime "
                 "relationship_type relationship_inferred is_automated tool_failure_signal_count total_output_tokens "
                 "has_total_output_tokens cwd transcript_fidelity deleted_at",
-    "messages": "session_id ordinal role content timestamp is_system prompt_source model",
+    "messages": "session_id ordinal role content timestamp is_system prompt_source model token_usage claude_message_id",
     "tool_calls": "session_id message_id",
 }
 
@@ -204,6 +204,25 @@ def build(meta, messages, since, until, seen):
             "buckets": sorted({int(t // BUCKET) for t in times}) if timed else [], "last": redact(last)[-600:]}
 
 
+def tokens_used(rows, since, until, seen):
+    """范围内读入、缓存和输出的 token 合计；没有记录返回 None。续接时抄进新会话的旧消息只算一次。"""
+    total = None
+    for r in rows:
+        ts = epoch(r["timestamp"])
+        if not r["token_usage"] or (ts is not None and not since <= ts < until):
+            continue
+        try:
+            usage = json.loads(r["token_usage"])
+        except ValueError:
+            continue
+        total = total or 0
+        mark = ("token", r["claude_message_id"] or f"{ts}|{r['token_usage']}")
+        if mark not in seen:
+            seen.add(mark)
+            total += sum(usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
+    return total
+
+
 def project_name(name):
     """哈希目录、纯日期目录和主目录都不是真正的项目名。"""
     return "" if re.fullmatch(r"[0-9a-f]{32}|[\d_-]+", name) or name == Path.home().name else redact(name)
@@ -219,12 +238,13 @@ def from_archive(since, until, seen):
         fallback = begin or (s["file_mtime"] and s["file_mtime"] / 1e9)
         if (begin and begin >= until) or (end and end < since):
             continue
-        rows = db.execute("select id, role, timestamp, is_system, prompt_source, model, case when role='user' then substr(content, 1, 60000) "
+        rows = db.execute("select id, role, timestamp, is_system, prompt_source, model, token_usage, claude_message_id, case when role='user' then substr(content, 1, 60000) "
                           "else substr(content, -1500) end as body from messages where session_id=? order by ordinal", (s["id"],)).fetchall()
         meta = {"id": s["id"], "tool": NAMES.get(s["agent"], s["agent"]), "source": s["agent"],
                 "title": redact(s["display_name"] or s["session_name"] or "")[:120], "project": project_name(s["project"] or ""),
                 "cwd": redact(s["cwd"] or ""), "errors": s["tool_failure_signal_count"], "summary_only": s["transcript_fidelity"] == "summary",
                 "tokens": s["total_output_tokens"] if s["has_total_output_tokens"] else None,
+                "used": tokens_used(rows, since, until, seen),
                 "model": next((r["model"] for r in reversed(rows) if r["model"]), ""), "fallback_time": fallback,
                 "sig": {"rel": s["relationship_type"], "inferred": s["relationship_inferred"], "entry": s["entrypoint"],
                         "kind": s["session_kind"], "auto": s["is_automated"],
@@ -263,7 +283,7 @@ def from_imports(since, until, seen):
             ms.sort(key=lambda m: m["ts"])
             pick = lambda k: next((str(m[k]) for m in ms if m.get(k)), "")
             meta = {"id": f"import:{tool}:{sid}", "tool": tool, "source": "import", "title": redact(pick("title"))[:120],
-                    "project": redact(pick("project")), "cwd": "", "errors": 0, "summary_only": False, "tokens": None,
+                    "project": redact(pick("project")), "cwd": "", "errors": 0, "summary_only": False, "tokens": None, "used": None,
                     "model": pick("model"), "fallback_time": ms[0]["ts"], "sig": {}}
             yield build(meta, [(m["role"], m["ts"], str(m["text"]), False, 0) for m in ms], since, until, seen)
 

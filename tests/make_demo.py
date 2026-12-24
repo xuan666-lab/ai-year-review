@@ -75,7 +75,7 @@ def session(i, tool, source, project, start, prompts, runs, **more):
         buckets |= {int((t + k) // 300) for k in range(0, int(run) + 1, 300)}
         t += run + R.randint(20, 500)
     return {"id": f"demo-{source}-{i:05d}", "sid": f"s-{i:08x}", "tool": tool, "source": source, "title": "", "project": project, "cwd": "", "errors": R.choice([0, 0, 0, 1, 3]),
-            "summary_only": False, "tokens": round(sum(runs) * R.uniform(8, 25)) if source in ("claude", "codex", "workbuddy") else None, "model": "", "sig": {}, "start": round(start),
+            "summary_only": False, "tokens": round(sum(runs) * R.uniform(8, 25)) if source in ("claude", "codex", "workbuddy") else None, "used": round(sum(runs) * R.uniform(9e3, 4.2e4)) if source in ("claude", "codex", "workbuddy") else None, "model": "", "sig": {}, "start": round(start),
             "end": round(t), "timed": True, "prompts": stamped, "copied": False, "runs": [round(r) for r in runs], "active": round(sum(runs)), "tools": round(sum(runs) / 20),
             "buckets": sorted(buckets), "last": "已处理完，结果在上面。", **more}
 
@@ -162,7 +162,7 @@ def findings(truth, rows, themes):
              "so_what": "所以呢：开口前多写一句“怎样算做完”，比事后纠正便宜。", "evidence": some(3, friction="理解错需求")}],
         "focus": {"title": "订单中台慢慢收尾，知识库助手接过了大头", "body": ["开头几个月，{{project.订单中台.share_early}} 的会话都在订单中台上；到最后几个月只剩 {{project.订单中台.share_late}}。知识库助手同期升到 {{project.知识库助手.share_late}}。", "官网改版集中在 3 月到 5 月，之后基本没再碰。"],
                   "evidence": some(2, project="订单中台", month=1) + some(1, project="知识库助手", month=11)},
-        "tools": {"title": "写代码和排障给 Codex，办公和数据给 WorkBuddy", "body": ["Cursor 从开头的 {{tool.Cursor.share_early}} 掉到最后的 {{tool.Cursor.share_late}}，空出来的份额主要去了 Codex。", "WorkBuddy 6 月才开始用，日常办公的完成率是 {{tool.WorkBuddy.type.日常办公.done}}，这类活不必再交给写代码的工具。"],
+        "tools": {"title": "排障给 Codex，办公和数据给 WorkBuddy", "body": ["Cursor 从开头的 {{tool.Cursor.share_early}} 掉到最后的 {{tool.Cursor.share_late}}，空出来的份额主要去了 Codex。", "WorkBuddy 6 月才开始用，日常办公的完成率是 {{tool.WorkBuddy.type.日常办公.done}}，这类活不必再交给写代码的工具。"],
                   "evidence": some(3, tool="WorkBuddy", type="日常办公", outcome="完成")},
         "collab": {"title": "放手让它跑的时间变长了，开口还是太短", "body": ["最长的那一成交代，1 月至少能连续跑 {{run.p90.first}}，12 月是 {{run.p90.last}}。有 {{parallel.share}} 的干活时间同时开着不止一个会话。", "发消息最多的是 {{hour.peak}}，深夜占 {{share.night}}。"],
                    "evidence": some(3, project="知识库助手", month=12)},
