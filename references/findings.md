@@ -39,7 +39,8 @@
 }
 ```
 
-- `numbers` 1 到 5 个；`top3` 正好 3 条；`changes.items` 3 到 5 条。
+- 用户想要艺术字标题时，把字形转成路径写进运行目录的 `title.svg`（带 `role="img"` 和 `aria-label`，不引用外部字体）；`headline` 会自动降为副标题。
+- `numbers` 1 到 6 个（写时长时说清是本人的 `hours` 还是全部的 `hours.all`）；`top3` 正好 3 条；`changes.items` 3 到 5 条。
 - `focus` 回答重心怎么迁移；`tools` 回答哪类活该交给谁；`collab` 讲作息、放手程度、并行、需求长短；`friction` 重点讲反复交代的要求，引用 2 到 4 句原话。
 - `timeline` 一个月最多一行，没有成果的月份跳过。
 - `kind` 只能是 规则、skill、自动化。`text` 要完整到能直接粘贴使用，可以写数字；规则写清适用范围，skill 写清名称、触发、做法，自动化写清时间、输入、产出。

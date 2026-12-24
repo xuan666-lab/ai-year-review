@@ -365,7 +365,9 @@ def compute(run, info, rows, owners, labels, themes):
     days = {f"{local(p['t']):%F}" for _, p in prompts if p["t"]}
     m.add("days.active", len(days), label="用过 AI 的天数")
     active = sum(s["active"] or 0 for s in owners)
-    m.add("hours", active // 3600, f"{active // 3600:,} 小时", "会话活跃时长合计（间隔超过 10 分钟只算 10 分钟）")
+    m.add("hours", active // 3600, f"{active // 3600:,} 小时", "本人发起的会话活跃时长合计（间隔超过 10 分钟只算 10 分钟）")
+    everything = sum(s["active"] or 0 for s in rows)
+    m.add("hours.all", everything // 3600, f"{everything // 3600:,} 小时", "全部会话活跃时长合计，含自动任务和子 agent")
     tokens = sum(s["tokens"] or 0 for s in owners)
     m.add("tokens", tokens, f"{tokens / 1e8:.1f} 亿" if tokens >= 1e8 else f"{tokens / 1e4:,.0f} 万", "输出 token，只含有记录的工具")
     used = sum(s.get("used") or 0 for s in rows)

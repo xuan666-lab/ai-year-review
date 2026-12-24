@@ -185,7 +185,7 @@ class Pipeline(unittest.TestCase):
         cls.run_dir = Path(HOME.name) / "run"
         cls.run_dir.mkdir(exist_ok=True)
         common.save_json(Path(HOME.name) / "current.json", {"run": "run", "since": "2026-03-01", "until": "2026-03-31", "tz": "Asia/Shanghai"})
-        cls.rows = [make(i, (f"给模块 {i} 加上导出", "不对，我说的是导入")) for i in range(30)] + [make(99, sig={"auto": 1})]
+        cls.rows = [make(i, (f"给模块 {i} 加上导出", "不对，我说的是导入")) for i in range(30)] + [make(99, ("巡检",) * 20, sig={"auto": 1})]
         common.write_jsonl(cls.run_dir / "sessions.jsonl", cls.rows)
 
     def setUp(self):
@@ -251,6 +251,17 @@ class Pipeline(unittest.TestCase):
         self.assertNotIn("{{", page)
         self.assertNotRegex(page, r"%%\w+%%")
         self.assertNotRegex(page, r"(src|href)=\"https?://")
+
+    def test_totals_include_machine_sessions(self):
+        names = ("sessions.all", "hours.all", "sessions.owner", "hours", "prompts", "days.active")
+        page = self.report(lambda f: f.update(numbers=[{"metric": n, "label": n} for n in names]))
+        self.assertIn("<b>31</b><span>sessions.all", page)
+        self.assertIn("<b>5 小时</b><span>hours.all", page)
+        self.assertIn("<b>3 小时</b><span>hours<", page)
+
+    def test_art_title_keeps_headline(self):
+        page = self.report(lambda f: f.update(title_svg="<svg></svg>"))
+        self.assertIn('<h1><svg></svg></h1><p class="lead">总评</p>', page)
 
     def test_report_rejects(self):
         def change(section, key, value):

@@ -251,12 +251,14 @@ class Report:
 
     def opening(self):
         numbers = self.f.get("numbers") or []
-        if not 1 <= len(numbers) <= 5:
-            self.problems.append("numbers: 需要 1 到 5 个")
+        if not 1 <= len(numbers) <= 6:
+            self.problems.append("numbers: 需要 1 到 6 个")
         items = "".join(f'<li><b>{self.text("{{" + str(n.get("metric")) + "}}", "numbers")}</b><span>{self.text(n.get("label"), "numbers")}</span></li>' for n in numbers)
         tools = "、".join(c["tool"] for c in self.charts["coverage"] if c["owner"])
+        headline, art = self.text(self.f.get("headline"), "headline"), self.f.get("title_svg")
+        title = f'<h1>{art}</h1><p class="lead">{headline}</p>' if art else f"<h1>{headline}</h1>"
         return (f'<header><p class="range">AI 协作年报，{self.meta["since"].replace("-", ".")} 至 {self.meta["until"].replace("-", ".")}</p>'
-                f'<h1>{self.text(self.f.get("headline"), "headline")}</h1><p class="scope">覆盖 {esc(tools)}。下面的结论只看本人亲手发起的会话，'
+                f'{title}<p class="scope">覆盖 {esc(tools)}。下面的结论只看本人亲手发起的会话，'
                 f'自动任务和子 agent 另外计数。</p><ul class="nums">{items}</ul></header>')
 
     def top3(self):
@@ -347,7 +349,7 @@ class Report:
                         for sid in sorted(self.cited, key=lambda x: self.sessions[x]["start"]) for s in [self.sessions[sid]])
         li = lambda xs: "<ul>" + "".join(f"<li>{x}</li>" for x in xs) + "</ul>"
         return (f'<section class="app" id="appendix"><p class="topic">附录</p><h2>数字怎么来的，哪些没算进去</h2>'
-                f'<h3>口径</h3>{li(["会话时长是相邻消息间隔之和，间隔超过 10 分钟只算 10 分钟。", "完成率 = 完成 ÷ 能看出结果的会话。返工率 = 出现理解错、走偏、结果有错、改过头或重复交代的会话占比。", f"样本少于 {MIN_N} 个的比例一律不写。", "同一句话因续接或分叉出现在几个会话里，只算一次。"])}'
+                f'<h3>口径</h3>{li(["会话时长是相邻消息间隔之和，间隔超过 10 分钟只算 10 分钟；几个会话同时进行时各算各的。", "完成率 = 完成 ÷ 能看出结果的会话。返工率 = 出现理解错、走偏、结果有错、改过头或重复交代的会话占比。", f"样本少于 {MIN_N} 个的比例一律不写。", "同一句话因续接或分叉出现在几个会话里，只算一次。"])}'
                 f'<h3>哪些算本人亲手发起</h3><table><thead><tr><th>归为</th><th>依据</th><th class="n">会话数</th></tr></thead><tbody>{origin}</tbody></table>'
                 f'<h3>各来源覆盖情况</h3><table class="cov"><thead><tr><th>工具</th>' + "".join(f'<th class="n{" opt" if k == "empty" else ""}">{v}</th>' for k, v in KINDS.items())
                 + f'<th class="n opt">最早</th><th class="n opt">最近</th></tr></thead><tbody>{cover}</tbody></table>'
@@ -419,6 +421,8 @@ def main():
         die(f"缺少 metrics.json 或 findings.json（应在 {run}）")
     if data["values"]["sessions.owner"]["value"] != len(owners) or data["values"]["sessions.all"]["value"] != len(rows):
         die("会话数据在算指标之后变过，请重跑 analyze.py metrics")
+    if (run / "title.svg").exists():
+        findings["title_svg"] = (run / "title.svg").read_text("utf-8")
     out = Path(a.out).expanduser().resolve() if a.out else run
     out.mkdir(parents=True, exist_ok=True)
     page = out / "report.html"

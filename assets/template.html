@@ -14,6 +14,8 @@ main{max-width:808px;margin:0 auto;padding:72px 24px 96px}
 .demo{background:var(--ink);color:#fff;text-align:center;font-size:14px;padding:8px 16px}
 h1,h2,h3,p,ul,ol,figure,table,pre{margin:0}
 h1{font-size:40px;line-height:1.35;font-weight:650;letter-spacing:-.01em;text-wrap:balance;margin-top:12px}
+h1 svg{display:block;width:100%;max-width:640px;height:auto;margin-top:24px}
+.lead{font-size:19px;line-height:1.65;font-weight:600;margin-top:28px}
 h2{font-size:27px;line-height:1.45;font-weight:650;text-wrap:balance;margin:4px 0 20px}
 h3{font-size:18px;line-height:1.6;font-weight:650;margin-bottom:6px}
 .topic,.range{color:var(--accent);font-size:14px;font-weight:600}
@@ -21,6 +23,7 @@ section{margin-top:88px;padding-top:28px;border-top:1px solid var(--line)}
 section>p{margin-bottom:14px}
 .scope{color:var(--soft);font-size:15px;margin-top:20px}
 .nums{display:grid;grid-template-columns:repeat(5,auto);justify-content:space-between;gap:28px 20px;margin-top:44px;padding:0;list-style:none}
+.nums:where(:has(li:nth-child(6))){grid-template-columns:repeat(3,1fr)}
 .nums b{display:block;font-size:30px;line-height:1.25;font-weight:650;white-space:nowrap}
 .nums span{color:var(--soft);font-size:14px}
 .wide{--w:min(1080px,100vw - 64px);margin-inline:calc((100% - var(--w))/2)}
