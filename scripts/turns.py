@@ -11,11 +11,11 @@ from pathlib import Path
 from analyze import load_sessions
 from common import epoch, save_json
 
-WEAK, SOLID = 2 * 3600, 12 * 3600   # 两轮之间最多等多久还算同一件事：来历不明的唤醒 / 确认是它自己启动的后台任务或 worker
+WEAK, FIRST = 2 * 3600, 12 * 3600   # 两轮之间最多等多久还算同一件事：来历不明的唤醒 / 头一次来信的 worker。它自己启动的后台任务、来过信的 worker 不设上限
 SILENT = 2 * 3600                   # 一轮之内这么久没有任何记录，多半是电脑休眠或在等人点确认，不计入
 NUDGE = re.compile(r"进度|跑了多少|还有多少|怎么样了|到哪|好了[吗么没]|完成了[吗么没]|多久")   # 催进度不算新请求
 OTHER = re.compile(r"\s*(You have \d+ orchestration message|Another Claude session sent)")   # 旧版记录没标来源，靠开头认
-MAIL = re.compile(r"\s*────")        # Orca 里 worker 的来信
+MAIL = re.compile(r"\s*────\s*From: (\S+)")   # Orca 里 worker 的来信
 
 
 def near(prompts, t):
@@ -23,7 +23,7 @@ def near(prompts, t):
 
 
 def claude_events(lines, prompts):
-    """原始记录 -> [(时刻, 种类, 附带)]。种类：H 人发的，W/w 后台任务唤醒（可靠/来历不明），a 在干活，E 正常结束，X 被打断，Q 与请求无关的唤醒。"""
+    """原始记录 -> [(时刻, 种类, 附带)]。种类：H 人发的，W/w 后台任务唤醒（可靠，附启动时刻和来信人/来历不明），a 在干活，E 正常结束，X 被打断，Q 与请求无关的唤醒。"""
     events, asked, launched = [], {}, {}
     for line in lines:
         if not any(k in line for k in (b'"turn_duration"', b'"type":"assistant"', b'"type":"user"')):
@@ -60,7 +60,7 @@ def claude_events(lines, prompts):
                 if re.search(r"<status>(stopped|killed)<", text):
                     events.append((t, "Q", None))
                 else:
-                    events.append((t, "W", launched.get(call and call[1])) if "<status>completed<" in text else (t, "w", None))
+                    events.append((t, "W", (launched.get(call and call[1]), None)) if "<status>completed<" in text else (t, "w", None))
             elif kind in ("peer", "auto-continuation") or OTHER.match(text):
                 events.append((t, "w", None))
             elif d.get("promptSource") == "system":
@@ -85,14 +85,14 @@ def codex_events(lines, prompts):
             if said is None:
                 continue
             kind = "W" if MAIL.match(said) else "Q" if said.lstrip().startswith("[Orca rules update") else "H"
-        events.append((t, kind, said if kind == "H" else t if kind == "W" else None))
+        events.append((t, kind, said if kind == "H" else (t, MAIL.match(said)[1]) if kind == "W" else None))
     return events
 
 
 def cut_turns(events):
-    """事件 -> 一轮一轮：{kind, start, end, ok, away, said, since}。"""
+    """事件 -> 一轮一轮：{kind, start, end, ok, away, said, since, sender}。"""
     turns, cur, last = [], None, 0
-    new = lambda t, k, x: {"kind": k, "start": t, "said": x if k == "H" else None, "since": x if k == "W" else None, "away": 0, "busy": False}
+    new = lambda t, k, x: {"kind": k, "start": t, "said": x if k == "H" else None, **dict(zip(("since", "sender"), x if k == "W" else (None, None))), "away": 0, "busy": False}
 
     def close(t, ok):
         nonlocal cur
@@ -125,7 +125,7 @@ def cut_turns(events):
 
 def chain(turns):
     """把被后台任务唤醒的轮接到引出它的请求后面 -> [{start, end, took, work, ok}]，秒。"""
-    out, live, held = [], None, None
+    out, live, held, heard = [], None, None, set()
     for turn in turns:
         length = turn["end"] - turn["start"] - turn["away"]
         if turn["kind"] == "H":
@@ -133,6 +133,7 @@ def chain(turns):
                 held = (held or 0) + length                            # 先记着，后面真有后台任务回来才算没做完
                 continue
             live, held = {"start": turn["start"], "end": turn["end"], "took": length, "work": length, "ok": turn["ok"]}, None
+            heard = set()
             out.append(live)
             if not turn["ok"]:
                 live = None
@@ -140,10 +141,12 @@ def chain(turns):
         if not live:
             continue
         wait = turn["start"] - live["end"]
-        solid = turn["kind"] == "W" and turn["since"] is not None and turn["since"] >= live["start"]
-        if turn["kind"] == "Q" or wait > (SOLID if solid else WEAK):
+        own = turn["kind"] == "W" and turn["since"] is not None and turn["since"] >= live["start"]
+        limit = WEAK if not own else FIRST if turn["sender"] and turn["sender"] not in heard else float("inf")
+        if turn["kind"] == "Q" or wait > limit:
             live = None
             continue
+        heard.add(turn["sender"])
         live.update(end=turn["end"], took=live["took"] + wait + length, work=live["work"] + length + (held or 0), ok=turn["ok"])
         held = None
         if not turn["ok"]:
