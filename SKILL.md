@@ -73,6 +73,12 @@ python3 $S/turns.py                        # 量每次请求从发出到做完�
 python3 $S/analyze.py metrics              # 打印全部可引用的指标
 ```
 
+`turns.py` 靠规则拼接，分多条消息推进的、脱离会话在后台跑的任务会拼短或认错起点。对排在前面的逐个回看原会话，不对的在 `$W/settings.json` 里写明起止后重跑，时长仍由脚本算：
+
+```json
+{"requests": {"s-1a2b3c4d": {"from": "2026-03-01T09:30:00+08:00", "to": "2026-03-02T18:00:00+08:00", "goal": "迁移订单库"}}}
+```
+
 “通关记录”一节（token 航程和徽章）由脚本自动生成，不用写。
 
 按 [findings.md](references/findings.md) 写 `$W/run-*/themes.json` 和 `findings.json`。动笔前回看证据会话的摘要，确认它真的支持那条结论。

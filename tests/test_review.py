@@ -145,24 +145,36 @@ class Requests(unittest.TestCase):
 
     def test_continue_joins_the_request(self):
         ask = ((0, "H", "执行计划"), (100, "E", None))
-        self.assertEqual(self.took(*ask, (5000, "H", "继续"), (5300, "E", None)), [(400, 400, True)])        # 中间在等你说话
-        self.assertEqual(self.took((0, "H", "执行计划"), (100, "X", None), (5000, "H", "继续"), (5300, "E", None)), [(400, 400, True)])
+        self.assertEqual(self.took(*ask, (5000, "H", "继续"), (5300, "E", None)), [(5300, 400, True)])       # 中间在等你说话
+        self.assertEqual(self.took((0, "H", "执行计划"), (100, "X", None), (5000, "H", "继续"), (5300, "E", None)), [(5300, 400, True)])
+        self.assertEqual(self.took(*ask, (200, "H", "暂停下"), (210, "E", None), (5000, "H", "继续执行"), (5300, "E", None)), [(5300, 410, True)])
         self.assertEqual(self.took(*ask, (5000, "H", "好像不对"), (5300, "E", None)), [(100, 100, True), (300, 300, True)])
-        self.assertEqual(self.took(*ask, (30000, "G", None), (30100, "E", None)), [(200, 200, True)])        # 目标暂停后由你恢复
+        self.assertEqual(self.took(*ask, (30000, "G", None), (30100, "E", None)), [(30100, 200, True)])      # 目标暂停后由你恢复
         self.assertEqual(self.took((0, "H", "执行计划"), (100, "a", None), (18000, "C", None), (18100, "E", None)), [(18100, 200, True)])   # 等额度恢复是实际耗时
 
-    def test_waiting_for_the_user_is_not_counted(self):
-        self.assertEqual(self.took((0, "H", "做页面"), (100, "a", None), (5100, "a", 5000), (5200, "E", None)), [(200, 200, True)])
-        self.assertEqual(self.took((0, "H", "做页面"), (100, "a", None), (40100, "a", None), (40200, "E", None)), [(200, 200, True)])   # 休眠
+    def test_waiting_for_the_user_is_elapsed_but_not_work(self):
+        self.assertEqual(self.took((0, "H", "做页面"), (100, "a", None), (5100, "a", 5000), (5200, "E", None)), [(5200, 200, True)])
+        self.assertEqual(self.took((0, "H", "做页面"), (100, "a", None), (40100, "a", None), (40200, "E", None)), [(40200, 200, True)])   # 休眠
 
     def test_progress_question_keeps_the_request_open(self):
         events = ((0, "H", "渲染全部镜头"), (50, "a", None), (100, "E", None), (1000, "H", "进度如何"), (1010, "a", None), (1020, "E", None))
-        self.assertEqual(self.took(*events), [(120, 120, True)])
+        self.assertEqual(self.took(*events), [(100, 100, True)])          # 干完后问一句，不算还在做
+        self.assertEqual(self.took(*events[:3], (1000, "H", "进度如何"), (1010, "a", None), (2000, "E", None)), [(2000, 1100, True)])
         self.assertEqual(self.took(*events, (3000, "W", T0 + 40), (3100, "E", None)), [(3100, 220, True)])
 
     def test_interrupted_and_steered(self):
         self.assertEqual(self.took((0, "H", "甲"), (10, "a", None), (20, "X", None), (100, "H", "乙"), (110, "a", None), (120, "H", "补一句"), (130, "a", None), (200, "E", None)),
                          [(20, 20, False), (100, 100, True)])
+
+    def test_checked_span_overrides_the_rules(self):
+        at = lambda m: f"2026-03-02T00:{m:02d}:00.000Z"
+        turn = lambda m: [{"timestamp": at(m), "type": "user", "origin": {"kind": "human"}, "message": {"content": f"第 {m} 句"}},
+                          {"timestamp": at(m + 1), "type": "assistant", "message": {"content": [], "stop_reason": "end_turn"}}]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "s.jsonl"
+            path.write_text("\n".join(json.dumps(x, separators=(",", ":"), ensure_ascii=False) for m in (0, 10, 20, 30) for x in turn(m)))
+            got = turns.measure(("claude", str(path), {}, {"from": at(10), "to": at(21), "goal": "整件事"}))
+        self.assertEqual([(round(r["took"]), r.get("goal")) for r in got], [(660, "整件事"), (60, None), (60, None)])
 
     def test_raw_records(self):
         at = lambda s: f"2026-03-02T00:00:{s:02d}.000Z"
@@ -351,14 +363,14 @@ class Pipeline(unittest.TestCase):
         self.assertIn('<h1><svg></svg></h1><p class="lead">总评</p>', page)
 
     def test_longest_requests_listed_once_per_session(self):
-        rows = [{"sid": self.rows[i % 12]["sid"], "start": T0, "end": T0 + 99000, "took": 90000 - i * 3600, "work": 60, "user": 9000} for i in range(24)]
+        rows = [{"sid": self.rows[i % 12]["sid"], "start": T0, "end": T0 + 99000, "took": 90000 - i * 3600, "work": 60, **({"goal": "核对过的任务"} if i == 0 else {})} for i in range(24)]
         common.save_json(self.run_dir / "turns.json", {"requests": rows, "sessions": 12, "unfinished": 1})
         self.addCleanup((self.run_dir / "turns.json").unlink)
         page = self.report(lambda f: f["collab"].update(body=["最久 {{request.longest}}，{{request.over_hour}}"]))
         self.assertIn("最久的 10 件事", page)
-        self.assertIn("最久 25.0 小时，24 次请求做了 1 小时以上", page)
+        self.assertIn("最久 25.0 小时，24 次请求用了 1 小时以上", page)
         self.assertEqual(page.count('class="dur"'), 10)
-        self.assertEqual(page.count("（另有 2.5 小时在等你，没算）"), 10)
+        self.assertEqual(page.count(">核对过的任务</a>"), 1)
         self.assertLess(page.index("25.0 小时</td>"), page.index("16.0 小时</td>"))
 
     def test_report_rejects(self):

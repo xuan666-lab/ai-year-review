@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """量出每次请求从发出到做完用了多久，写进本次运行目录的 turns.json。
 
-一次请求从你发出消息算起，到它引出的最后一轮结束为止：等后台任务、子 agent 和派出去的 worker 都算在内；
-“继续”“进度”这类短句并进原来的请求；等你说话、等你回答问题的时间不算。直接读会话原文件（只读），目前支持 Claude Code 和 Codex，只输出时间，不输出内容。
+一次请求从你发出消息算起，到它引出的最后一轮结束为止：等后台任务、子 agent、worker 和等你回话都算在内。
+“继续”“进度”这类短句并进原来的请求；拼得不对的，读过内容后在 settings.json 的 requests 里写明起止。直接读会话原文件（只读），目前支持 Claude Code 和 Codex，只输出时间，不输出内容。
 """
 import json, re, shutil, subprocess, sys
 from bisect import bisect_right
@@ -10,13 +10,13 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from analyze import load_sessions
-from common import epoch, save_json
+from common import WORK, epoch, load_json, save_json
 
 WEAK = 2 * 3600                     # 来历不明的唤醒，隔这么久就不当成同一件事
 SERVICE = 12 * 3600                 # shortcut: 后台命令隔这么久才退出，按常驻服务算，不当成在等它；真有单条命令要跑更久时再调大
-SILENT = 2 * 3600                   # 一轮之内这么久没有任何记录，多半是电脑休眠或在等人点确认，不计入
-NUDGE = re.compile(r"^\s*(请?继续|接着|go on|continue)|^\s*(ok|好[的了]?|可以|是的|对|确认|同意|yes)[\s,.!，。！]*$|"
-                   r"进度|跑了多少|还有多少|怎么样了|到哪|好了[吗么没]|完成了[吗么没]|多久", re.I)   # 催一句、应一声，不算新请求
+SILENT = 2 * 3600                   # 一轮之内这么久没有任何记录，多半是电脑休眠或在等人点确认，不算在干活
+GO = re.compile(r"^\s*(请?继续|接着|暂停|go on|continue)|^\s*(ok|好[的了]?|可以|是的|对|确认|同意|yes)[\s,.!，。！]*$", re.I)   # 催一句、应一声，不算新请求
+STATUS = re.compile(r"进度|跑了多少|还有多少|怎么样了|到哪|还在.{0,6}[吗么]|好了[吗么没]|完成了[吗么没]|多久")              # 问进度也不算
 OTHER = re.compile(r"\s*(You have \d+ orchestration message|Another Claude session sent)")   # 旧版记录没标来源，靠开头认
 MAIL = re.compile(r"\s*────\s*From: .*?\((\S+?)\)")   # Orca 里 worker 的来信
 GOAL = b'<codex_internal_context source=\\"goal\\"'      # Codex 目标模式自己接着干
@@ -137,8 +137,13 @@ def cut_turns(events):
     return turns
 
 
+def total(ask):
+    return {"start": ask[0]["start"], "end": ask[-1]["end"], "took": ask[-1]["end"] - ask[0]["start"], "ok": ask[-1]["ok"],
+            "work": sum(turn["end"] - turn["start"] - turn["away"] for turn in ask)}
+
+
 def chain(turns, events=()):
-    """把每一轮归到引出它的那次请求 -> [{start, end, took, work, user, ok}]，秒。
+    """把每一轮归到引出它的那次请求 -> [{start, end, took, work, ok}]，秒。
 
     后台任务和 worker 的来信归到启动它们的那次请求，哪怕中间你又交代了别的事。"""
     asks, owner, cur = [], [], None
@@ -148,7 +153,7 @@ def chain(turns, events=()):
         idle = lambda ask: turn["start"] - ask[-1]["end"]
         if kind == "H":
             said = turn["said"] or ""
-            mine = cur if cur and len(said) <= 16 and NUDGE.search(said) else []
+            mine = cur if cur and len(said) <= 16 and (GO.search(said) or STATUS.search(said)) else []
             if not mine:
                 asks.append(mine)
             cur = mine
@@ -164,25 +169,34 @@ def chain(turns, events=()):
         owner.append(mine)
         if mine is not None:
             mine.append(turn)
+    def running(ask, a, b):
+        """a 轮结束后、b 轮开始时，这次请求启动的东西还有没回来的。"""
+        return any(k in "WMQ" and x and ask[0]["start"] <= x <= a["end"] and b["start"] <= t and (k == "M" or t - x <= SERVICE) for t, k, x in events)
+
     out = []
     for ask in asks:
-        start, end, user = ask[0]["start"], ask[-1]["end"], sum(turn["away"] for turn in ask)
-        for a, b in zip(ask, ask[1:]):
-            # 你再开口（或恢复目标）之前没有它启动的东西在跑，才算在等你
-            if b["kind"] in "HG" and not any(k in "WMQ" and x and start <= x <= a["end"] and b["start"] <= t and (k == "M" or t - x <= SERVICE) for t, k, x in events):
-                user += b["start"] - a["end"]
-        out.append({"start": start, "end": end, "took": end - start - user, "work": sum(t["end"] - t["start"] - t["away"] for t in ask), "user": user, "ok": ask[-1]["ok"]})
+        # 活已经干完，事后问一句进度，不算还在做；问完又干了一阵的算
+        while len(ask) > 1 and ask[-1]["kind"] == "H" and not GO.search(ask[-1]["said"]) and ask[-1]["end"] - ask[-1]["start"] < 600 and not running(ask, *ask[-2:]):
+            ask.pop()
+        out.append(total(ask))
     return out
 
 
 def measure(job):
-    source, path, prompts = job
+    source, path, prompts, checked = job
     if path.endswith(".zst"):
         raw = subprocess.run(["zstd", "-dqc", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True).stdout.split(b"\n")
     else:
         raw = Path(path).read_bytes().split(b"\n")
     events = (claude_events if source == "claude" else codex_events)(raw, prompts)
-    return chain(cut_turns(events), events)
+    turns = cut_turns(events)
+    if not checked:
+        return chain(turns, events)
+    begin, end = epoch(checked["from"]), epoch(checked["to"])
+    inside = [turn for turn in turns if begin <= turn["start"] <= end]
+    if not inside:
+        raise SystemExit(f"settings.json 里 requests 写的起止对不上会话：{checked}")
+    return [{**total(inside), "ok": True, "goal": checked["goal"]}] + chain([turn for turn in turns if turn not in inside], events)
 
 
 def source_files():
@@ -198,13 +212,13 @@ def source_files():
 
 def main():
     run, _, rows = load_sessions()
-    files = source_files()
+    files, checked = source_files(), load_json(WORK / "settings.json", {}).get("requests", {})
     owners = [s for s in rows if s["kind"] == "owner" and s["source"] in ("claude", "codex")]
-    jobs = [(s["sid"], (s["source"], files[s["source"], s["id"].split(":")[-1]], {p["t"]: p["text"][:200] for p in s["prompts"] if p["t"]}))
+    jobs = [(s["sid"], (s["source"], files[s["source"], s["id"].split(":")[-1]], {p["t"]: p["text"][:200] for p in s["prompts"] if p["t"]}, checked.get(s["sid"])))
             for s in owners if (s["source"], s["id"].split(":")[-1]) in files]
     with ProcessPoolExecutor() as pool:
         done = [(sid, r) for (sid, _), got in zip(jobs, pool.map(measure, [j for _, j in jobs])) for r in got]
-    finished = [{"sid": sid, **{k: round(v) for k, v in r.items() if k != "ok"}} for sid, r in done if r["ok"]]
+    finished = [{"sid": sid, **{k: v if k == "goal" else round(v) for k, v in r.items() if k != "ok"}} for sid, r in done if r["ok"]]
     save_json(run / "turns.json", {"requests": sorted(finished, key=lambda r: -r["took"]), "unfinished": len(done) - len(finished),
                                    "sessions": len(jobs), "missing": len(owners) - len(jobs)})
     print(f"量了 {len(jobs)} 个会话里的 {len(finished)} 次请求（另有 {len(done) - len(finished)} 次被打断或没有收尾，不算）；{len(owners) - len(jobs)} 个会话找不到原文件")
