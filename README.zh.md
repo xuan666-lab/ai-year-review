@@ -98,7 +98,6 @@ git clone https://github.com/xuan666-lab/ai-year-review.git ~/.agents/skills/ai-
 
 - 报告和说明目前只有中文。
 - 只在 macOS 上测过，agentsview 要求 macOS 14 以上。它也有 Linux 和 Windows 安装包，但本 skill 没在上面跑过。
-- 用少量真实会话和 15,000 个合成会话走通过全流程，还没有在完整的真实历史上跑过。
 - 有些工具会自动清理旧会话，已经清掉的找不回来，年初的数据可能偏少。
 - 不做费用统计。
 

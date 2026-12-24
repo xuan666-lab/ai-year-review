@@ -99,7 +99,6 @@ Type of work, outcome and causes of rework are judged by the model and not check
 ## Known limits
 
 - Tested on macOS only; agentsview needs macOS 14+. It also ships Linux and Windows builds, but this skill has not been run there.
-- The full flow has been run on a small set of real sessions and on 15,000 synthetic ones, not yet on a complete real history.
 - Some tools delete old sessions on their own. Those cannot be recovered, so the early months may look thin.
 - No cost statistics.
 
