@@ -191,10 +191,11 @@ class Report:
         self.cited.update(dict.fromkeys(r["sid"] for r in rows))
         top, body = max(r["took"] for r in rows), ""
         for r in rows:
-            begin, work = local(r["start"]), min(r["work"], r["took"])
-            body += (f'<tr><td><a href="#{r["sid"]}">{esc(self.labels[r["sid"]]["goal"])}</a><small>{begin.year}年{begin.month}月{begin.day}日 {begin:%H:%M} 发出，{esc(self.sessions[r["sid"]]["tool"])}</small>'
+            begin, end, work = local(r["start"]), local(r["end"]), min(r["work"], r["took"])
+            away = f"（另有 {minutes(r['user'])}在等你，没算）" if r["user"] >= 600 else ""
+            body += (f'<tr><td><a href="#{r["sid"]}">{esc(self.labels[r["sid"]]["goal"])}</a><small>{begin.year}年{begin.month}月{begin.day}日 {begin:%H:%M} 发出，{f"{end.month}月{end.day}日 " if end.date() != begin.date() else ""}{end:%H:%M} 停下，{esc(self.sessions[r["sid"]]["tool"])}{away}</small>'
                      f'<div class="dur"><i style="width:{work / top * 100:.1f}%"></i><i class="thin" style="width:{(r["took"] - work) / top * 100:.1f}%"></i></div></td><td class="n">{minutes(r["took"])}</td></tr>')
-        return figure(f"从发出请求到做完，最久的 {len(rows)} 件事", "后台任务、子 agent 和派出去的 worker 都算在内，等你回答的时间不算。深色是主会话自己在干活，浅色是在等它们。"
+        return figure(f"从发出请求到做完，最久的 {len(rows)} 件事", "等后台任务、子 agent、worker 和额度恢复都算在内，等你说话或回答的时间不算。深色是主会话自己在干活，浅色是在等它们。你说“继续”算同一件事，换了别的说法就算新的一次。"
                       "同一个会话只列最久的一次。只量得出 Claude Code 和 Codex。", f'<table class="long"><tbody>{body}</tbody></table>')
 
     def length(self):

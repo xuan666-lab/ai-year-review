@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """量出每次请求从发出到做完用了多久，写进本次运行目录的 turns.json。
 
-一次请求从你发出消息算起，到它引出的最后一轮结束为止：等后台任务、子 agent 和派出去的 worker 都算在内，
-等你回答问题的时间不算。直接读会话原文件（只读），目前支持 Claude Code 和 Codex，只输出时间，不输出内容。
+一次请求从你发出消息算起，到它引出的最后一轮结束为止：等后台任务、子 agent 和派出去的 worker 都算在内；
+“继续”“进度”这类短句并进原来的请求；等你说话、等你回答问题的时间不算。直接读会话原文件（只读），目前支持 Claude Code 和 Codex，只输出时间，不输出内容。
 """
 import json, re, shutil, subprocess, sys
+from bisect import bisect_right
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from analyze import load_sessions
 from common import epoch, save_json
 
-WEAK, FIRST = 2 * 3600, 12 * 3600   # 两轮之间最多等多久还算同一件事：来历不明的唤醒 / 头一次来信的 worker。它自己启动的后台任务、来过信的 worker 不设上限
+WEAK = 2 * 3600                     # 来历不明的唤醒，隔这么久就不当成同一件事
+SERVICE = 12 * 3600                 # shortcut: 后台命令隔这么久才退出，按常驻服务算，不当成在等它；真有单条命令要跑更久时再调大
 SILENT = 2 * 3600                   # 一轮之内这么久没有任何记录，多半是电脑休眠或在等人点确认，不计入
-NUDGE = re.compile(r"进度|跑了多少|还有多少|怎么样了|到哪|好了[吗么没]|完成了[吗么没]|多久")   # 催进度不算新请求
+NUDGE = re.compile(r"^\s*(请?继续|接着|go on|continue)|^\s*(ok|好[的了]?|可以|是的|对|确认|同意|yes)[\s,.!，。！]*$|"
+                   r"进度|跑了多少|还有多少|怎么样了|到哪|好了[吗么没]|完成了[吗么没]|多久", re.I)   # 催一句、应一声，不算新请求
 OTHER = re.compile(r"\s*(You have \d+ orchestration message|Another Claude session sent)")   # 旧版记录没标来源，靠开头认
-MAIL = re.compile(r"\s*────\s*From: (\S+)")   # Orca 里 worker 的来信
+MAIL = re.compile(r"\s*────\s*From: .*?\((\S+?)\)")   # Orca 里 worker 的来信
+GOAL = b'<codex_internal_context source=\\"goal\\"'      # Codex 目标模式自己接着干
 
 
 def near(prompts, t):
@@ -23,7 +27,7 @@ def near(prompts, t):
 
 
 def claude_events(lines, prompts):
-    """原始记录 -> [(时刻, 种类, 附带)]。种类：H 人发的，W/w 后台任务唤醒（可靠，附启动时刻和来信人/来历不明），a 在干活，E 正常结束，X 被打断，Q 与请求无关的唤醒。"""
+    """原始记录 -> [(时刻, 种类, 附带)]。种类：H 人发的，W/M/w 后台任务唤醒、worker 来信（都附启动时刻）、来历不明的唤醒，G 目标模式续跑，C 额度恢复后自动续跑，a 在干活，E 正常结束，X 被打断，Q 与请求无关的唤醒。"""
     events, asked, launched = [], {}, {}
     for line in lines:
         if not any(k in line for k in (b'"turn_duration"', b'"type":"assistant"', b'"type":"user"')):
@@ -57,11 +61,11 @@ def claude_events(lines, prompts):
                 events.append((t, "X", None))
             elif kind == "task-notification":
                 call = re.search(r"<tool-use-id>(\S+?)</tool-use-id>", text)
-                if re.search(r"<status>(stopped|killed)<", text):
-                    events.append((t, "Q", None))
-                else:
-                    events.append((t, "W", (launched.get(call and call[1]), None)) if "<status>completed<" in text else (t, "w", None))
-            elif kind in ("peer", "auto-continuation") or OTHER.match(text):
+                since = launched.get(call and call[1])
+                events.append((t, "Q" if re.search(r"<status>(stopped|killed)<", text) else "W" if since else "w", since))
+            elif kind == "auto-continuation":
+                events.append((t, "C", None))
+            elif kind == "peer" or OTHER.match(text):
                 events.append((t, "w", None))
             elif d.get("promptSource") == "system":
                 events.append((t, "Q", None))
@@ -71,7 +75,8 @@ def claude_events(lines, prompts):
 
 
 def codex_events(lines, prompts):
-    events, stamp = [], re.compile(rb'\{"timestamp":"([^"]+)"')
+    events, stamp, met = [], re.compile(rb'\{"timestamp":"([^"]+)"'), {}
+    writers = {m[1].encode() for m in map(MAIL.match, prompts.values()) if m}
     for line in lines:
         head = line[:400]
         kind = next((k for k, marks in (("E", (b'"task_complete"', b'"turn_complete"')), ("X", (b'"turn_aborted"',)), ("S", (b'"task_started"', b'"turn_started"')),
@@ -79,29 +84,38 @@ def codex_events(lines, prompts):
         m = stamp.match(head)
         if not kind or not m:
             continue
-        t, said = epoch(m[1].decode()), None
-        if kind == "U":
-            said = near(prompts, t)
-            if said is None:
+        t, extra = epoch(m[1].decode()), None
+        if kind == "a" and b'_call"' in head and b" send " in line:
+            for w in [w for w in writers if w not in met and w in line]:
+                met[w] = t                                             # 头一次给这个 worker 发话，就是派它的时候
+        elif kind == "U":
+            extra = near(prompts, t)
+            if GOAL in line[:900]:
+                kind, extra = "G", None
+            elif extra is None:
                 continue
-            kind = "W" if MAIL.match(said) else "Q" if said.lstrip().startswith("[Orca rules update") else "H"
-        events.append((t, kind, said if kind == "H" else (t, MAIL.match(said)[1]) if kind == "W" else None))
+            elif mail := MAIL.match(extra):
+                extra = met.get(mail[1].encode())
+                kind = "M" if extra else "w"
+            else:
+                kind, extra = ("Q", None) if extra.lstrip().startswith("[Orca rules update") else ("H", extra)
+        events.append((t, kind, extra))
     return events
 
 
 def cut_turns(events):
-    """事件 -> 一轮一轮：{kind, start, end, ok, away, said, since, sender}。"""
+    """事件 -> 一轮一轮：{kind, start, end, ok, away, said, since}。"""
     turns, cur, last = [], None, 0
-    new = lambda t, k, x: {"kind": k, "start": t, "said": x if k == "H" else None, **dict(zip(("since", "sender"), x if k == "W" else (None, None))), "away": 0, "busy": False}
+    new = lambda t, k, x: {"kind": k, "start": t, "said": x if k == "H" else None, "since": x if k in "WM" else None, "away": 0, "busy": False}
 
     def close(t, ok):
         nonlocal cur
         turns.append({**cur, "end": t, "ok": ok})
         cur = None
 
-    for t, k, x in sorted(events, key=lambda e: (e[0], "QSWwHaEX".index(e[1]))):
+    for t, k, x in sorted(events, key=lambda e: (e[0], "QSGCMWwHaEX".index(e[1]))):
         if cur is None:
-            if k in "SHWwQ":
+            if k in "SHWMGCwQ":
                 cur = new(t, k, x)
             elif k in "aE" and turns and t - turns[-1]["end"] < 120:   # 收尾钩子之后又接着说了几句
                 turns[-1]["end"] = t
@@ -114,7 +128,7 @@ def cut_turns(events):
                 close(t, k == "E")
         elif not cur["busy"] and cur["kind"] in "SQw":                 # 系统消息先到，真正的触发者后到
             cur = new(t, k, x)
-        elif k == "H" and t - last > SILENT:                           # 上一轮没有收尾就断了
+        elif k == "C" or k not in "S" and t - last > SILENT:           # 上一轮没有收尾就断了
             close(last, False)
             cur = new(t, k, x)
         last = t
@@ -123,34 +137,41 @@ def cut_turns(events):
     return turns
 
 
-def chain(turns):
-    """把被后台任务唤醒的轮接到引出它的请求后面 -> [{start, end, took, work, ok}]，秒。"""
-    out, live, held, heard = [], None, None, set()
+def chain(turns, events=()):
+    """把每一轮归到引出它的那次请求 -> [{start, end, took, work, user, ok}]，秒。
+
+    后台任务和 worker 的来信归到启动它们的那次请求，哪怕中间你又交代了别的事。"""
+    asks, owner, cur = [], [], None
+    begins = [turn["start"] for turn in turns]
     for turn in turns:
-        length = turn["end"] - turn["start"] - turn["away"]
-        if turn["kind"] == "H":
-            if live and turn["said"] and len(turn["said"]) <= 16 and NUDGE.search(turn["said"]) and turn["ok"]:
-                held = (held or 0) + length                            # 先记着，后面真有后台任务回来才算没做完
-                continue
-            live, held = {"start": turn["start"], "end": turn["end"], "took": length, "work": length, "ok": turn["ok"]}, None
-            heard = set()
-            out.append(live)
-            if not turn["ok"]:
-                live = None
-            continue
-        if not live:
-            continue
-        wait = turn["start"] - live["end"]
-        own = turn["kind"] == "W" and turn["since"] is not None and turn["since"] >= live["start"]
-        limit = WEAK if not own else FIRST if turn["sender"] and turn["sender"] not in heard else float("inf")
-        if turn["kind"] == "Q" or wait > limit:
-            live = None
-            continue
-        heard.add(turn["sender"])
-        live.update(end=turn["end"], took=live["took"] + wait + length, work=live["work"] + length + (held or 0), ok=turn["ok"])
-        held = None
-        if not turn["ok"]:
-            live = None
+        kind, mine = turn["kind"], None
+        idle = lambda ask: turn["start"] - ask[-1]["end"]
+        if kind == "H":
+            said = turn["said"] or ""
+            mine = cur if cur and len(said) <= 16 and NUDGE.search(said) else []
+            if not mine:
+                asks.append(mine)
+            cur = mine
+        elif kind in "GC":
+            mine = cur
+        elif kind in "WM":
+            at = bisect_right(begins, turn["since"]) - 1
+            mine = owner[at] if 0 <= at < len(owner) else None
+            if mine and kind == "W" and idle(mine) > SERVICE:
+                mine = None
+        elif kind in "wS" and cur and idle(cur) <= WEAK:
+            mine = cur
+        owner.append(mine)
+        if mine is not None:
+            mine.append(turn)
+    out = []
+    for ask in asks:
+        start, end, user = ask[0]["start"], ask[-1]["end"], sum(turn["away"] for turn in ask)
+        for a, b in zip(ask, ask[1:]):
+            # 你再开口（或恢复目标）之前没有它启动的东西在跑，才算在等你
+            if b["kind"] in "HG" and not any(k in "WMQ" and x and start <= x <= a["end"] and b["start"] <= t and (k == "M" or t - x <= SERVICE) for t, k, x in events):
+                user += b["start"] - a["end"]
+        out.append({"start": start, "end": end, "took": end - start - user, "work": sum(t["end"] - t["start"] - t["away"] for t in ask), "user": user, "ok": ask[-1]["ok"]})
     return out
 
 
@@ -158,9 +179,10 @@ def measure(job):
     source, path, prompts = job
     if path.endswith(".zst"):
         raw = subprocess.run(["zstd", "-dqc", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True).stdout.split(b"\n")
-        return chain(cut_turns(codex_events(raw, prompts)))
-    with open(path, "rb") as f:
-        return chain(cut_turns((claude_events if source == "claude" else codex_events)(f, prompts)))
+    else:
+        raw = Path(path).read_bytes().split(b"\n")
+    events = (claude_events if source == "claude" else codex_events)(raw, prompts)
+    return chain(cut_turns(events), events)
 
 
 def source_files():

@@ -124,22 +124,32 @@ class Requests(unittest.TestCase):
     """从发出请求到做完：时刻都用相对秒数。"""
 
     def took(self, *events):
-        return [(round(r["took"]), round(r["work"]), r["ok"]) for r in turns.chain(turns.cut_turns([(T0 + t, k, x) for t, k, x in events]))]
+        return [(round(r["took"]), round(r["work"]), r["ok"]) for r in self.chain([(T0 + t, k, x) for t, k, x in events])]
+
+    def chain(self, events):
+        return turns.chain(turns.cut_turns(events), events)
 
     def test_background_work_is_included(self):
-        self.assertEqual(self.took((0, "H", "渲染"), (60, "a", None), (100, "E", None), (900000, "W", (T0 + 50, None)), (900050, "a", None), (900100, "E", None)), [(900100, 200, True)])
+        self.assertEqual(self.took((0, "H", "渲染"), (60, "a", None), (100, "E", None), (30000, "W", T0 + 50), (30050, "a", None), (30100, "E", None)), [(30100, 200, True)])
 
     def test_unrelated_wakeups_end_the_request(self):
         ask = ((0, "H", "改标题"), (60, "a", None), (100, "E", None))
         self.assertEqual(self.took(*ask, (30000, "w", None), (30100, "E", None)), [(100, 100, True)])      # 隔太久，来历不明
-        self.assertEqual(self.took(*ask, (30000, "W", (T0 - 500, None)), (30100, "E", None)), [(100, 100, True)])  # 是更早的任务留下的
+        self.assertEqual(self.took(*ask, (30000, "W", T0 - 500), (30100, "E", None)), [(100, 100, True)])  # 是更早的任务留下的
+        self.assertEqual(self.took(*ask, (90000, "W", T0 + 50), (90100, "E", None)), [(100, 100, True)])   # 常驻服务第二天才退出
         self.assertEqual(self.took(*ask, (200, "Q", None), (300, "E", None)), [(100, 100, True)])
 
-    def test_long_wait_for_a_worker_needs_an_earlier_letter(self):
-        mail = lambda t, who: ((t, "W", (T0 + t, who)), (t + 100, "E", None))
-        ask = ((0, "H", "跑评测"), (100, "E", None))
-        self.assertEqual(self.took(*ask, *mail(5000, "甲"), *mail(90000, "甲")), [(90100, 300, True)])
-        self.assertEqual(self.took(*ask, *mail(5000, "甲"), *mail(90000, "乙")), [(5100, 200, True)])   # 隔很久才头一次来信，未必是这件事
+    def test_work_belongs_to_the_request_that_started_it(self):
+        ask = ((0, "H", "跑评测"), (100, "E", None), (1000, "H", "顺便改个标题"), (1100, "E", None))
+        self.assertEqual(self.took(*ask, (90000, "M", T0 + 50), (90100, "E", None)), [(90100, 200, True), (100, 100, True)])   # worker 隔多久来信都算
+
+    def test_continue_joins_the_request(self):
+        ask = ((0, "H", "执行计划"), (100, "E", None))
+        self.assertEqual(self.took(*ask, (5000, "H", "继续"), (5300, "E", None)), [(400, 400, True)])        # 中间在等你说话
+        self.assertEqual(self.took((0, "H", "执行计划"), (100, "X", None), (5000, "H", "继续"), (5300, "E", None)), [(400, 400, True)])
+        self.assertEqual(self.took(*ask, (5000, "H", "好像不对"), (5300, "E", None)), [(100, 100, True), (300, 300, True)])
+        self.assertEqual(self.took(*ask, (30000, "G", None), (30100, "E", None)), [(200, 200, True)])        # 目标暂停后由你恢复
+        self.assertEqual(self.took((0, "H", "执行计划"), (100, "a", None), (18000, "C", None), (18100, "E", None)), [(18100, 200, True)])   # 等额度恢复是实际耗时
 
     def test_waiting_for_the_user_is_not_counted(self):
         self.assertEqual(self.took((0, "H", "做页面"), (100, "a", None), (5100, "a", 5000), (5200, "E", None)), [(200, 200, True)])
@@ -147,8 +157,8 @@ class Requests(unittest.TestCase):
 
     def test_progress_question_keeps_the_request_open(self):
         events = ((0, "H", "渲染全部镜头"), (50, "a", None), (100, "E", None), (1000, "H", "进度如何"), (1010, "a", None), (1020, "E", None))
-        self.assertEqual(self.took(*events), [(100, 100, True)])
-        self.assertEqual(self.took(*events, (3000, "W", (T0 + 40, None)), (3100, "E", None)), [(3100, 220, True)])
+        self.assertEqual(self.took(*events), [(120, 120, True)])
+        self.assertEqual(self.took(*events, (3000, "W", T0 + 40), (3100, "E", None)), [(3100, 220, True)])
 
     def test_interrupted_and_steered(self):
         self.assertEqual(self.took((0, "H", "甲"), (10, "a", None), (20, "X", None), (100, "H", "乙"), (110, "a", None), (120, "H", "补一句"), (130, "a", None), (200, "E", None)),
@@ -164,13 +174,13 @@ class Requests(unittest.TestCase):
                line(type="system", subtype="turn_duration", timestamp=at(9)),
                line(type="user", timestamp=at(30), origin={"kind": "task-notification"}, message={"content": "<task-notification><tool-use-id>toolu_1</tool-use-id><status>completed</status>"}),
                line(type="assistant", timestamp=at(39), message={"content": [], "stop_reason": "end_turn"})]
-        self.assertEqual([(r["took"], r["work"]) for r in turns.chain(turns.cut_turns(turns.claude_events(log, {t(0): "渲染"})))], [(39, 18)])
+        self.assertEqual([(r["took"], r["work"]) for r in self.chain(turns.claude_events(log, {t(0): "渲染"}))], [(39, 18)])
         log = [line(timestamp=at(0), type="event_msg", payload={"type": "task_started"}),
                line(timestamp=at(1), type="response_item", payload={"type": "message", "role": "developer"}),
                line(timestamp=at(2), type="response_item", payload={"type": "message", "role": "user"}),
                line(timestamp=at(8), type="response_item", payload={"type": "function_call"}),
                line(timestamp=at(9), type="event_msg", payload={"type": "task_complete"})]
-        self.assertEqual([(r["took"], r["ok"]) for r in turns.chain(turns.cut_turns(turns.codex_events(log, {t(2): "修一下"})))], [(7, True)])
+        self.assertEqual([(r["took"], r["ok"]) for r in self.chain(turns.codex_events(log, {t(2): "修一下"}))], [(7, True)])
 
 
 class Origin(unittest.TestCase):
@@ -341,13 +351,14 @@ class Pipeline(unittest.TestCase):
         self.assertIn('<h1><svg></svg></h1><p class="lead">总评</p>', page)
 
     def test_longest_requests_listed_once_per_session(self):
-        rows = [{"sid": self.rows[i % 12]["sid"], "start": T0, "end": T0 + 9, "took": 90000 - i * 3600, "work": 60} for i in range(24)]
+        rows = [{"sid": self.rows[i % 12]["sid"], "start": T0, "end": T0 + 99000, "took": 90000 - i * 3600, "work": 60, "user": 9000} for i in range(24)]
         common.save_json(self.run_dir / "turns.json", {"requests": rows, "sessions": 12, "unfinished": 1})
         self.addCleanup((self.run_dir / "turns.json").unlink)
         page = self.report(lambda f: f["collab"].update(body=["最久 {{request.longest}}，{{request.over_hour}}"]))
         self.assertIn("最久的 10 件事", page)
         self.assertIn("最久 25.0 小时，24 次请求做了 1 小时以上", page)
         self.assertEqual(page.count('class="dur"'), 10)
+        self.assertEqual(page.count("（另有 2.5 小时在等你，没算）"), 10)
         self.assertLess(page.index("25.0 小时</td>"), page.index("16.0 小时</td>"))
 
     def test_report_rejects(self):
