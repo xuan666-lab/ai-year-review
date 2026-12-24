@@ -1,0 +1,237 @@
+"""合成数据测试：python3 -m unittest discover -s tests"""
+import json, os, sqlite3, sys, tempfile, unittest
+from pathlib import Path
+
+HOME = tempfile.TemporaryDirectory()
+os.environ["AI_YEAR_REVIEW_HOME"] = HOME.name
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import analyze, collect, common, render
+
+common.set_tz("Asia/Shanghai")
+T0 = common.day_start("2026-03-02")
+SINCE, UNTIL = common.day_start("2026-01-01"), common.day_start("2027-01-01")
+
+
+def make(i=1, prompts=("给导出功能加上日期筛选",), last="好了", **over):
+    meta = {"id": f"x:{i}", "tool": "Codex", "source": "codex", "title": "", "project": "p", "cwd": "", "errors": 0,
+            "summary_only": False, "tokens": None, "model": "", "sig": {}, "fallback_time": T0, **over}
+    msgs = []
+    for k, p in enumerate(prompts):
+        msgs += [("user", T0 + i * 7200 + k * 300, p, 0, 0), ("assistant", T0 + i * 7200 + k * 300 + 120, last, 0, 2)]
+    return collect.build(meta, msgs, SINCE, UNTIL, set())
+
+
+class Redact(unittest.TestCase):
+    def test_secrets_removed(self):
+        cases = {
+            "用 sk-abcDEF1234567890abcd 调": "sk-abc", "export OPENAI_API_KEY=abcd1234efgh": "abcd1234", "密码是 hunter22": "hunter22",
+            'password: "p@ssw0rd!"': "p@ssw0rd", "postgres://root:s3cret@db.host/x": "s3cret", "https://a.com/cb?token=zzz999&x=1": "zzz999",
+            "Authorization: Bearer abc.def-123456": "abc.def", "打 13812345678 给我": "13812345678", "+86 138-1234-5678": "1234-5678",
+            "发到 me.name+x@mail.example.com": "me.name", "身份证 11010519491231002X": "19491231", "ghp_abcdefghijklmnop1234": "ghp_abc",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----": "MIIabc", "AKIAIOSFODNN7EXAMPLE": "AKIAIO",
+            "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.abc": "eyJhbG", "/Users/somebody/work/a.py": "somebody"}
+        for text, secret in cases.items():
+            self.assertNotIn(secret, common.redact(text), text)
+
+    def test_ordinary_text_kept(self):
+        for text in ("时间戳 1700000000000 没问题", "提交 9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", "会话 12345678-90ab-4cde-8f01-234567890abc",
+                     "src/components/UserProfileCardContainer2.tsx 报错", "token 用量太高了", "GPT-5 和 Claude 比一下"):
+            self.assertEqual(common.redact(text), text)
+
+    def test_idempotent(self):
+        once = common.redact("api_key=abcdef123456 13812345678")
+        self.assertEqual(common.redact(once), once)
+
+
+class CleanPrompt(unittest.TestCase):
+    def test_wrappers(self):
+        self.assertEqual(common.clean_prompt("<system-reminder data-role='x'>环境</system-reminder><user_query>画张图</user_query>"), "画张图")
+        self.assertEqual(common.clean_prompt("还没好吗\n<system-reminder>\n内部\n</system-reminder>"), "还没好吗")
+        self.assertEqual(common.clean_prompt("<command-name>/review</command-name><command-args>PR 12</command-args>"), "/review PR 12")
+        for noise in ("/clear", "<command-name>/model</command-name>", "This session is being continued from a previous conversation", "[Request interrupted by user]"):
+            self.assertEqual(common.clean_prompt(noise), "", noise)
+
+
+    def test_thinking_removed_from_reply(self):
+        self.assertEqual(common.clean_reply("[Thinking] 想一想 [/Thinking] 做完了"), "做完了")
+        self.assertEqual(common.clean_reply("被截断的思考 [/Thinking] 好 [Thinking] 又想 [/Thinking]"), "好")
+
+
+class Normalize(unittest.TestCase):
+    def test_turns_and_time(self):
+        s = make(prompts=("做一个页面", "不对，重来"))
+        self.assertEqual((len(s["prompts"]), s["tools"], s["runs"]), (2, 4, [120, 120]))
+        self.assertEqual(s["active"], 420)
+
+    def test_long_gap_is_capped(self):
+        self.assertEqual(collect.activity([0, 60, 60 + 86400]), 60 + collect.GAP)
+
+    def test_replayed_prompt_counts_once(self):
+        seen, meta = set(), lambda i: {"id": i, "fallback_time": T0, "sig": {}}
+        msgs = [("user", T0, "同一句话", 0, 0)]
+        self.assertEqual(len(collect.build(meta("a"), msgs, SINCE, UNTIL, seen)["prompts"]), 1)
+        copy = collect.build(meta("b"), msgs, SINCE, UNTIL, seen)
+        self.assertEqual((copy["prompts"], copy["copied"]), ([], True))
+
+    def test_range(self):
+        old = [("user", SINCE - 100, "去年的", 0, 0), ("user", SINCE + 100, "今年的", 0, 0)]
+        s = collect.build({"id": "a", "fallback_time": None, "sig": {}}, old, SINCE, UNTIL, set())
+        self.assertEqual([p["text"] for p in s["prompts"]], ["今年的"])
+        self.assertIsNone(collect.build({"id": "a", "fallback_time": None, "sig": {}}, old[:1], SINCE, UNTIL, set()))
+
+    def test_schema_mismatch_is_reported(self):
+        folder = Path(HOME.name) / "agentsview"
+        folder.mkdir(exist_ok=True)
+        db = sqlite3.connect(folder / "sessions.db")
+        db.execute("create table if not exists sessions(id)")
+        db.close()
+        with self.assertRaisesRegex(SystemExit, "表结构变了"):
+            collect.open_archive()
+
+
+class Origin(unittest.TestCase):
+    settings = {"automated_projects": ["bot"], "automated_prompts": ["^每日巡检"]}
+
+    def kind(self, s, rows=None):
+        return analyze.classify_origin(s, analyze.machine_templates(rows or [s]), self.settings)[0]
+
+    def test_signals(self):
+        self.assertEqual(self.kind(make()), "owner")
+        self.assertEqual(self.kind(make(sig={"rel": "subagent"})), "subagent")
+        for sig in ({"rel": "subagent", "inferred": 1}, {"entry": "sdk-cli"}, {"kind": "non-interactive"}, {"sdk": True}, {"auto": 1}):
+            self.assertEqual(self.kind(make(sig=sig)), "automated", sig)
+        self.assertEqual(self.kind(make(sig={"rel": "continuation"})), "owner")
+        self.assertEqual(self.kind(make(prompts=("/clear",))), "empty")
+
+    def test_content_rules(self):
+        for p in ("[cron:abc 每日简报] 请执行", '{"task":"群聊"}', "每日巡检：全部服务", "Reply with exactly OK"):
+            self.assertEqual(self.kind(make(prompts=(p,))), "automated", p)
+        self.assertEqual(self.kind(make(project="bot")), "automated")
+        self.assertEqual(self.kind(make(cwd="/private/tmp/eval-3")), "automated")
+        self.assertEqual(self.kind(make(cwd="/private/tmp/eval-3", prompts=("看看", "不对"))), "owner")
+
+    def test_templates(self):
+        text = "请按照下面的评分标准检查这份回答是否满足全部要求并给出最终分数，不要解释原因，也不要复述题目内容，编号 {}"
+        single = [make(i, (text.format(i),)) for i in range(12)]
+        self.assertEqual(self.kind(single[0], single), "automated")
+        chatty = [make(i, (text.format(i), "不对，再看看")) for i in range(12)]
+        self.assertEqual(self.kind(chatty[0], chatty), "owner")
+        short = [make(i, ("继续",)) for i in range(30)]
+        self.assertEqual(self.kind(short[0], short), "owner")
+
+
+class Imports(unittest.TestCase):
+    good = {"tool": "豆包工作", "session": "a", "time": "2026-09-03T14:20:00+08:00", "role": "user", "text": "列十个选题"}
+
+    def parse(self, *rows):
+        path = Path(HOME.name) / "in.jsonl"
+        path.write_text("\n".join(r if isinstance(r, str) else json.dumps(r, ensure_ascii=False) for r in rows), "utf-8")
+        return collect.parse_import(path)
+
+    def test_good(self):
+        groups = self.parse(self.good, "", {**self.good, "role": "assistant", "text": "好"}, {**self.good, "session": "b", "time": "2026-09-03 08:00"})
+        self.assertEqual({k: len(v) for k, v in groups.items()}, {("豆包工作", "a"): 2, ("豆包工作", "b"): 1})
+
+    def test_bad_lines_are_located(self):
+        for row, message in (("{oops", "第 2 行不是合法 JSON"), ({**self.good, "role": "system"}, "第 2 行的 role"), ({**self.good, "time": "昨天"}, "第 2 行的 time"),
+                             ({**self.good, "text": " "}, "第 2 行缺少字段：text"), ("[1]", "第 2 行缺少字段")):
+            with self.assertRaisesRegex(ValueError, message):
+                self.parse(self.good, row)
+
+
+class Pipeline(unittest.TestCase):
+    """归类完整性、指标和报告校验。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.run_dir = Path(HOME.name) / "run"
+        cls.run_dir.mkdir(exist_ok=True)
+        common.save_json(Path(HOME.name) / "current.json", {"run": "run", "since": "2026-03-01", "until": "2026-03-31", "tz": "Asia/Shanghai"})
+        cls.rows = [make(i, (f"给模块 {i} 加上导出", "不对，我说的是导入")) for i in range(30)] + [make(99, sig={"auto": 1})]
+        common.write_jsonl(cls.run_dir / "sessions.jsonl", cls.rows)
+
+    def setUp(self):
+        (Path(HOME.name) / "labels.jsonl").unlink(missing_ok=True)
+        for f in (self.run_dir / "batches").glob("*") if (self.run_dir / "batches").exists() else []:
+            f.unlink()
+
+    def label(self, s, **over):
+        return {"id": s["sid"], "goal": "加导出", "type": "写代码", "outcome": "完成", "friction": ["理解错需求"], "quote": "我说的是导入", "artifact": "", "asks": ["先确认再动手"], **over}
+
+    def answer(self, items):
+        (self.run_dir / "batches" / "b001.json").write_text(json.dumps(items, ensure_ascii=False), "utf-8")
+
+    def test_incomplete_labels_block_report(self):
+        analyze.prepare()
+        owners = self.rows[:30]
+        self.answer([self.label(s) for s in owners[:28]] + [self.label(owners[28], quote="他没说过这句"), self.label(owners[29], type="摸鱼"), {"id": "s-nope"}])
+        with self.assertRaises(SystemExit):
+            analyze.merge()
+        self.assertEqual(len(analyze.cached_labels()), 28)
+        with self.assertRaisesRegex(SystemExit, "还有 2 个会话没归类"):
+            analyze.metrics()
+        analyze.prepare()  # 只重新生成缺的
+        self.assertEqual((self.run_dir / "batches" / "b001.md").read_text("utf-8").count("### s-"), 2)
+        self.answer([self.label(s) for s in owners[28:]])
+        analyze.merge()
+        self.assertEqual(len(analyze.cached_labels()), 30)
+
+    def test_changed_session_is_relabelled(self):
+        analyze.prepare()
+        self.answer([self.label(s) for s in self.rows[:30]])
+        analyze.merge()
+        changed = [make(0, ("换了一个需求",))] + self.rows[1:30]
+        todo, _ = analyze.pending(changed, analyze.cached_labels())
+        self.assertEqual([s["sid"] for s in todo], [changed[0]["sid"]])
+
+    def report(self, edit=lambda f: None):
+        analyze.prepare()
+        self.answer([self.label(s) for s in self.rows[:30]])
+        analyze.merge()
+        analyze.asks()
+        common.save_json(self.run_dir / "themes.json", [{"name": "先确认", "members": ["a1"]}])
+        analyze.metrics()
+        sid, ev = self.rows[0]["sid"], {"evidence": [self.rows[0]["sid"]]}
+        sec = {"title": "结论", "body": ["共 {{sessions.owner}} 个"], **ev}
+        findings = {"headline": "总评", "numbers": [{"metric": "sessions.owner", "label": "个会话"}], "top3_title": "三件事",
+                    "top3": [{"title": "发现", "body": ["{{done}} 做完，用的是 GPT-5，3 月 2 日开始"], "so_what": "所以呢：改", **ev}] * 3,
+                    "focus": dict(sec), "tools": dict(sec), "collab": dict(sec), "friction": {**sec, "quotes": [{"session": sid, "text": "不对，我说的是导入"}]},
+                    "results": {**sec, "timeline": [{"month": "2026-03", "text": "上线", **ev}]},
+                    "changes": {"title": "改", "items": [{"title": "规则", "kind": "规则", "why": "说过 {{theme.1.count}} 次", "evidence": ["theme:1"], "text": "先问 3 个问题 <b>"}] * 3}}
+        edit(findings)
+        _, _, rows = analyze.load_sessions()
+        owners, labels = analyze.complete_labels(rows)
+        return render.build_html(common.load_json(self.run_dir / "metrics.json"), findings, owners, labels, {})
+
+    def test_report(self):
+        page = self.report()
+        self.assertIn("共 30 个", page)
+        self.assertIn("100% 做完，用的是 GPT-5", page)
+        self.assertIn("说过 30 次", page)
+        self.assertIn("先问 3 个问题 &lt;b&gt;", page)
+        self.assertNotIn("{{", page)
+        self.assertNotRegex(page, r"%%\w+%%")
+        self.assertNotRegex(page, r"(src|href)=\"https?://")
+
+    def test_report_rejects(self):
+        def change(section, key, value):
+            return lambda f: f[section].__setitem__(key, value)
+        cases = [
+            (change("focus", "body", ["大约 37% 的会话"]), "手写了数字“37%”"), (change("focus", "title", "翻了三倍"), "手写了数字“三倍”"),
+            (change("tools", "body", ["{{tool.Nope.sessions}}"]), "不存在的指标 tool.Nope.sessions"), (change("collab", "evidence", []), "没有证据"),
+            (change("collab", "evidence", ["s-deadbeef"]), "证据 s-deadbeef 不是"), (change("collab", "evidence", [self.rows[30]["sid"]]), "不是本人发起的会话"),
+            (change("friction", "quotes", [{"session": self.rows[0]["sid"], "text": "编的一句话"}]), "找不到原文"), (change("changes", "items", []), "需要 3 到 5 条")]
+        for edit, message in cases:
+            with self.assertRaisesRegex(SystemExit, message):
+                self.report(edit)
+
+    def test_theme_members_checked(self):
+        self.report()
+        for themes, message in (([{"name": "x", "members": ["a9"]}], "不在 asks.json"), ([{"name": "x", "members": ["a1"]}, {"name": "y", "members": ["a1"]}], "同时归到")):
+            common.save_json(self.run_dir / "themes.json", themes)
+            with self.assertRaisesRegex(SystemExit, message):
+                analyze.metrics()
+
+
+if __name__ == "__main__":
+    unittest.main()
